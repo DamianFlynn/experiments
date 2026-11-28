@@ -1300,7 +1300,7 @@ class TokenCliCase(Case):
         return code, out.getvalue(), err.getvalue()
 
     def write_old(self):
-        schedule.write_env_file(self.env_file, OLD_TOKEN)
+        schedule.write_env_file(schedule.SecretPath(self.env_file), OLD_TOKEN)
 
     def stored(self):
         with open(self.env_file, encoding="utf-8") as fh:
@@ -1653,7 +1653,7 @@ class TestAppJWT(Case):
             content = fh.read()
         # the key is read once through the verified handle, then signed with
         # through the pipe (openssl never reopens the path)
-        loaded = schedule.load_app_key({"private_key_file": pkcs1}, isdir=lambda p: False)
+        loaded = schedule.load_app_key({"private_key_file": schedule.SecretPath(pkcs1)}, isdir=lambda p: False)
         self.assertEqual(loaded, ("pem", content))
         _header, claims = self.verify(pkcs1, schedule.make_jwt(
             "Iv23x", loaded, 1_800_000_000))
@@ -1682,7 +1682,7 @@ class TestAppJWT(Case):
 
 class TestAppKey(AppCase):
     def test_file_checks(self):
-        s = {"private_key_file": self.key, "workspace": self.ws}
+        s = {"private_key_file": schedule.SecretPath(self.key), "workspace": self.ws}
         self.assertEqual(schedule.load_app_key(s, isdir=lambda p: False), ("pem", KEY_TEXT))
         os.chmod(self.key, 0o644)
         with self.assertRaises(schedule.AuthError) as cm:
@@ -1694,7 +1694,7 @@ class TestAppKey(AppCase):
         shutil.copy(self.key, inside)
         os.chmod(inside, 0o600)
         with self.assertRaises(schedule.AuthError) as cm:
-            schedule.load_app_key({"private_key_file": inside, "workspace": self.ws},
+            schedule.load_app_key({"private_key_file": schedule.SecretPath(inside), "workspace": self.ws},
                                   isdir=lambda p: False)
         self.assertIn("inside the workspace", str(cm.exception))
         synced = os.path.join(self.tmp, "Dropbox")
@@ -1702,11 +1702,11 @@ class TestAppKey(AppCase):
         shutil.copy(self.key, os.path.join(synced, "k.pem"))
         os.chmod(os.path.join(synced, "k.pem"), 0o600)
         with self.assertRaises(schedule.AuthError) as cm:
-            schedule.load_app_key({"private_key_file": os.path.join(synced, "k.pem")},
+            schedule.load_app_key({"private_key_file": schedule.SecretPath(os.path.join(synced, "k.pem"))},
                                   isdir=lambda p: False)
         self.assertIn("synced", str(cm.exception))
         with self.assertRaises(schedule.AuthError) as cm:
-            schedule.load_app_key({"private_key_file": self.key + ".gone"})
+            schedule.load_app_key({"private_key_file": schedule.SecretPath(self.key + ".gone")})
         self.assertIn("does not exist", str(cm.exception))
 
     def test_keychain_item(self):
@@ -2051,7 +2051,7 @@ class TestReviewFindings(AppCase):
         old = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old)
-        schedule.write_env_file("token.env", NEW_TOKEN)
+        schedule.write_env_file(schedule.SecretPath("token.env"), NEW_TOKEN)
         with open(os.path.join(self.tmp, "token.env"), encoding="utf-8") as fh:
             self.assertEqual(fh.read(), "GITHUB_TOKEN={}\n".format(NEW_TOKEN))
         self.assertEqual(os.stat("token.env").st_mode & 0o777, 0o600)
@@ -2163,18 +2163,23 @@ class TestTokenWhere(Case):
                          schedule.token_settings(cfg)["account"])
 
     def test_relative_paths_are_resolved_once(self):
+        """The settings carry UNRESOLVED secret paths, joined with the
+        workspace (or the working directory for --env-file) and never
+        normalised; `token where` hands the wrappers the resolved one."""
         path = streams_file(self.tmp, token={"store": "env-file", "env_file": "token.env",
                                              "private_key_file": "../keys/app.pem"})
         cfg = schedule.load_streams(path)
         s = schedule.token_settings(cfg)
-        self.assertEqual(s["env_file"], os.path.join(self.ws, "token.env"))
-        self.assertEqual(s["private_key_file"], os.path.join(self.tmp, "keys", "app.pem"))
+        self.assertIsInstance(s["env_file"], schedule.SecretPath)
+        self.assertEqual(s["env_file"].requested, os.path.join(self.ws, "token.env"))
+        self.assertEqual(s["private_key_file"].requested,
+                         os.path.join(self.ws, "..", "keys", "app.pem"))   # `..` kept
         self.assertEqual(self.where(path, "env-file"), os.path.join(self.ws, "token.env"))
         old = os.getcwd()
         os.chdir(self.tmp)
         self.addCleanup(os.chdir, old)
         args = mock.Mock(store=None, env_file="cli.env")
-        self.assertEqual(schedule.token_settings(cfg, args)["env_file"],
+        self.assertEqual(schedule.token_settings(cfg, args)["env_file"].requested,
                          os.path.join(self.tmp, "cli.env"))
 
     def test_a_token_block_inside_a_stream_is_refused(self):
@@ -2268,7 +2273,7 @@ class TestWrappersFollowTheSettings(Case):
 
     def test_env_file_from_the_streams_file(self):
         custom = os.path.join(self.tmp, "secrets", "gh.env")
-        schedule.write_env_file(custom, self.VALUE)
+        schedule.write_env_file(schedule.SecretPath(custom), self.VALUE)
         for which in ("cron", "launchd"):
             with self.subTest(wrapper=which):
                 shutil.rmtree(self.ws, ignore_errors=True)
@@ -2326,7 +2331,7 @@ class TestWrappersFollowTheSettings(Case):
                     shutil.rmtree(os.path.join(self.tmp, "skill"), ignore_errors=True)
                     script = self.wrapper(which, {"store": "env-file",
                                                   "env_file": "token.env"})
-                    schedule.write_env_file(os.path.join(self.ws, "token.env"), self.VALUE)
+                    schedule.write_env_file(schedule.SecretPath(os.path.join(self.ws, "token.env")), self.VALUE)
                     proc, got = self.run_wrapper(
                         script, first_path=decoy_dir,
                         cwd=self.tmp if cwd == "tmp" else self.ws)
@@ -2336,7 +2341,7 @@ class TestWrappersFollowTheSettings(Case):
     def test_a_writable_token_folder_stops_both_wrappers(self):
         folder = os.path.join(self.tmp, "loose")
         target = os.path.join(folder, "gh.env")
-        schedule.write_env_file(target, self.VALUE)
+        schedule.write_env_file(schedule.SecretPath(target), self.VALUE)
         os.chmod(folder, 0o777)
         self.addCleanup(os.chmod, folder, 0o700)
         for which in ("cron", "launchd"):
@@ -2409,7 +2414,7 @@ class TestSecretFolders(SecretFolderCase):
         old = os.umask(0o022)
         self.addCleanup(os.umask, old)
         target = os.path.join(self.tmp, "new", "token.env")
-        self.assertEqual(schedule.write_env_file(target, NEW_TOKEN), [])
+        self.assertEqual(schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN), [])
         self.assertEqual(self.mode(os.path.dirname(target)), 0o700)
 
     def test_an_own_loose_folder_is_tightened_and_said(self):
@@ -2450,7 +2455,7 @@ class TestSecretFolders(SecretFolderCase):
     def test_the_home_folder_and_temp_dirs_count_as_shared(self):
         home = self.folder("home", 0o755)
         with mock.patch.dict(os.environ, {"HOME": home}):
-            notes = schedule.secure_secret_dir(home)
+            notes = schedule.secure_secret_dir(schedule.SecretPath(home))
             self.assertEqual(self.mode(home), 0o755)
             self.assertIn("shared location", notes[0])
             import tempfile
@@ -2464,24 +2469,24 @@ class TestSecretFolders(SecretFolderCase):
         readable = self.folder("theirs", 0o755)
         writable = self.folder("theirs-w", 0o777)
         with self.owned_as({readable: 0, writable: 0}):
-            notes = schedule.secure_secret_dir(readable)
+            notes = schedule.secure_secret_dir(schedule.SecretPath(readable))
             self.assertIn("not your own folder", notes[0])
             self.assertEqual(self.mode(readable), 0o755)
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.secure_secret_dir(writable)
+                schedule.secure_secret_dir(schedule.SecretPath(writable))
             self.assertIn("put the file in a private folder", str(cm.exception))
             self.assertEqual(self.mode(writable), 0o777)
         # Not ours and not root: refused by the path check, never chmod-ed.
         foreign = self.folder("foreign", 0o755)
         with self.owned_as({foreign: FOREIGN_UID}):
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.secure_secret_dir(foreign)
+                schedule.secure_secret_dir(schedule.SecretPath(foreign))
             self.assertIn("{} is owned by uid {} (neither you nor root)".format(
                 foreign, FOREIGN_UID), str(cm.exception))
             self.assertEqual(self.mode(foreign), 0o755)
             # ... and the ancestors kept their real relation: our own folder next
             # to it, created on the way, passes
-            notes = schedule.secure_secret_dir(os.path.join(self.tmp, "ours"))
+            notes = schedule.secure_secret_dir(schedule.SecretPath(os.path.join(self.tmp, "ours")))
             self.assertEqual(notes, [])
             self.assertEqual(self.mode(os.path.join(self.tmp, "ours")), 0o700)
 
@@ -2502,20 +2507,20 @@ class TestSecretFolders(SecretFolderCase):
     # --- read paths -----------------------------------------------------------
 
     def test_check_secret_dir(self):
-        self.assertIsNone(schedule.check_secret_dir(self.folder("a", 0o700)))
+        self.assertIsNone(schedule.check_secret_dir(schedule.SecretPath(self.folder("a", 0o700))))
         self.assertIn("readable by group or others",
-                      schedule.check_secret_dir(self.folder("b", 0o750)))
+                      schedule.check_secret_dir(schedule.SecretPath(self.folder("b", 0o750))))
         for mode in (0o770, 0o707, 0o777):
             with self.subTest(mode=oct(mode)):
                 d = self.folder("c", mode)
                 with self.assertRaises(schedule.SecretDirError) as cm:
-                    schedule.check_secret_dir(d)
+                    schedule.check_secret_dir(schedule.SecretPath(d))
                 self.assertIn("chmod 700 {}".format(d), str(cm.exception))
                 self.assertEqual(self.mode(d), mode)        # a read never chmods
 
     def test_the_app_key_folder(self):
         os.chmod(self.keydir, 0o777)
-        s = {"private_key_file": self.key, "workspace": self.ws}
+        s = {"private_key_file": schedule.SecretPath(self.key), "workspace": self.ws}
         with self.assertRaises(schedule.AuthError) as cm:
             schedule.load_app_key(s, isdir=lambda p: False)
         self.assertIn("writable by group or others", str(cm.exception))
@@ -2541,7 +2546,7 @@ class TestSecretFolders(SecretFolderCase):
     def test_token_status_and_where_on_the_env_file(self):
         d = self.folder("cfg", 0o700)
         target = os.path.join(d, "token.env")
-        schedule.write_env_file(target, NEW_TOKEN)
+        schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN)
         path = streams_file(self.tmp, token={"store": "env-file", "env_file": target})
         os.chmod(d, 0o777)
         code, out, _err = self.run_cli(["token", "status", "--streams", path],
@@ -2590,7 +2595,7 @@ class TestSecretChain(SecretFolderCase):
     def test_the_finding_a_private_folder_under_a_writable_parent(self):
         target = self.put_token(self.private)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.check_secret_dir(self.private)
+            schedule.check_secret_dir(schedule.SecretPath(self.private))
         msg = str(cm.exception)
         self.assertIn("{} is writable by group or others (mode 777) without the sticky "
                       "bit".format(self.shared), msg)
@@ -2619,7 +2624,7 @@ class TestSecretChain(SecretFolderCase):
             fh.write(KEY_TEXT)
         os.chmod(key, 0o600)
         with self.assertRaises(schedule.AuthError) as cm:
-            schedule.load_app_key({"private_key_file": key}, isdir=lambda p: False)
+            schedule.load_app_key({"private_key_file": schedule.SecretPath(key)}, isdir=lambda p: False)
         self.assertIn("without the sticky bit", str(cm.exception))
 
     def test_a_missing_folder_under_a_writable_parent_is_not_created(self):
@@ -2632,10 +2637,10 @@ class TestSecretChain(SecretFolderCase):
     def test_the_sticky_exception(self):
         os.chmod(self.shared, 0o1777)                         # like /tmp
         target = self.put_token(self.private)
-        self.assertIsNone(schedule.check_secret_dir(self.private))
-        real, st = schedule.verify_secret_chain(target)
+        self.assertIsNone(schedule.check_secret_dir(schedule.SecretPath(self.private)))
+        real, st = schedule.verify_secret_chain(schedule.SecretPath(target))
         self.assertEqual(real, target)
-        data, _st = schedule.open_secret_file(target)
+        data, _st = schedule.open_secret_file(schedule.SecretPath(target))
         self.assertIn(NEW_TOKEN.encode(), data)
 
     def test_the_real_temp_directory_passes_through_its_sticky_bit(self):
@@ -2647,14 +2652,14 @@ class TestSecretChain(SecretFolderCase):
         if not (st.st_mode & 0o022 and st.st_mode & 0o1000):
             self.skipTest("the temp directory is not sticky and world-writable here")
         safe = self.folder("safe", 0o700)
-        self.assertIsNone(schedule.check_secret_dir(safe))
+        self.assertIsNone(schedule.check_secret_dir(schedule.SecretPath(safe)))
 
     @unittest.skipUnless(AS_ROOT, "chown needs root")
     def test_the_sticky_exception_needs_the_entry_to_be_ours(self):
         os.chmod(self.shared, 0o1777)
         os.chown(self.private, FOREIGN_UID, -1)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.check_secret_dir(self.private)
+            schedule.check_secret_dir(schedule.SecretPath(self.private))
         self.assertIn("protects only entries owned by you or root, but {} is owned by "
                       "uid {}".format(self.private, FOREIGN_UID), str(cm.exception))
 
@@ -2666,12 +2671,12 @@ class TestSecretChain(SecretFolderCase):
         os.chmod(mine, 0o700)
         os.chown(theirs, FOREIGN_UID, -1)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.check_secret_dir(mine)
+            schedule.check_secret_dir(schedule.SecretPath(mine))
         self.assertIn("{} is owned by uid {} (neither you nor root)".format(
             theirs, FOREIGN_UID), str(cm.exception))
         target = self.put_token(mine)
         with self.assertRaises(schedule.SecretDirError):
-            schedule.open_secret_file(target)
+            schedule.open_secret_file(schedule.SecretPath(target))
 
     @unittest.skipUnless(AS_ROOT, "chown needs root")
     def test_a_foreign_secret_file(self):
@@ -2679,10 +2684,10 @@ class TestSecretChain(SecretFolderCase):
         target = self.put_token(safe)
         os.chown(target, FOREIGN_UID, -1)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.open_secret_file(target)
+            schedule.open_secret_file(schedule.SecretPath(target))
         self.assertIn("owned by uid {}, not you".format(FOREIGN_UID), str(cm.exception))
         with self.assertRaises(schedule.SecretDirError):
-            schedule.env_file_for_wrapper(target)
+            schedule.env_file_for_wrapper(schedule.SecretPath(target))
 
     def test_a_symlinked_path_is_walked_to_its_real_place(self):
         safe = self.folder("safe", 0o700)
@@ -2691,8 +2696,8 @@ class TestSecretChain(SecretFolderCase):
         link_dir = os.path.join(links, "cfg")
         os.symlink("../safe", link_dir)                       # relative, with `..`
         via_link = os.path.join(link_dir, "token.env")
-        self.assertEqual(schedule.verify_secret_chain(via_link)[0], target)
-        self.assertIsNone(schedule.check_secret_dir(link_dir))
+        self.assertEqual(schedule.verify_secret_chain(schedule.SecretPath(via_link))[0], target)
+        self.assertIsNone(schedule.check_secret_dir(schedule.SecretPath(link_dir)))
         path = streams_file(self.tmp, token={"store": "env-file", "env_file": via_link})
         code, out, _err = self.run_cli(["token", "where", "--streams", path,
                                         "--field", "env-file"])
@@ -2702,7 +2707,7 @@ class TestSecretChain(SecretFolderCase):
         os.symlink(self.private, bad)
         self.put_token(self.private)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.open_secret_file(os.path.join(bad, "token.env"))
+            schedule.open_secret_file(schedule.SecretPath(os.path.join(bad, "token.env")))
         self.assertIn("without the sticky bit", str(cm.exception))
 
     def test_a_symlink_in_a_writable_folder_is_a_substitution_point(self):
@@ -2711,7 +2716,7 @@ class TestSecretChain(SecretFolderCase):
         link = os.path.join(self.shared, "cfg")               # the link's folder is 777
         os.symlink(safe, link)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.open_secret_file(os.path.join(link, "token.env"))
+            schedule.open_secret_file(schedule.SecretPath(os.path.join(link, "token.env")))
         self.assertIn("another user can rename {}".format(link), str(cm.exception))
 
     @unittest.skipUnless(AS_ROOT, "lchown needs root")
@@ -2723,7 +2728,7 @@ class TestSecretChain(SecretFolderCase):
         os.symlink(safe, link)
         os.lchown(link, FOREIGN_UID, -1)
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.open_secret_file(os.path.join(link, "token.env"))
+            schedule.open_secret_file(schedule.SecretPath(os.path.join(link, "token.env")))
         self.assertIn("{} is a symlink owned by uid {}".format(link, FOREIGN_UID),
                       str(cm.exception))
 
@@ -2732,8 +2737,8 @@ class TestSecretChain(SecretFolderCase):
         target = self.put_token(safe)
         alias = os.path.join(safe, "alias.env")
         os.symlink("token.env", alias)
-        self.assertEqual(schedule.env_file_for_wrapper(alias), target)
-        data, _st = schedule.open_secret_file(alias)
+        self.assertEqual(schedule.env_file_for_wrapper(schedule.SecretPath(alias)), target)
+        data, _st = schedule.open_secret_file(schedule.SecretPath(alias))
         self.assertIn(NEW_TOKEN.encode(), data)
 
     def test_a_swap_between_check_and_open_is_refused(self):
@@ -2751,14 +2756,14 @@ class TestSecretChain(SecretFolderCase):
             return r
         with mock.patch.object(schedule, "resolve_secret_path", stale):
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.open_secret_file(target)
+                schedule.open_secret_file(schedule.SecretPath(target))
         self.assertIn("changed while it was being checked", str(cm.exception))
 
     def test_the_write_goes_to_the_real_folder(self):
         safe = self.folder("safe", 0o700)
         links = self.folder("links", 0o700)
         os.symlink(safe, os.path.join(links, "cfg"))
-        schedule.write_env_file(os.path.join(links, "cfg", "token.env"), NEW_TOKEN)
+        schedule.write_env_file(schedule.SecretPath(os.path.join(links, "cfg", "token.env")), NEW_TOKEN)
         self.assertTrue(os.path.isfile(os.path.join(safe, "token.env")))
         self.assertTrue(os.path.islink(os.path.join(links, "cfg")))
 
@@ -2775,11 +2780,11 @@ class TestSecretChainOwnersBySeam(SecretFolderCase):
         os.chmod(theirs, 0o700)
         with self.owned_as({theirs: FOREIGN_UID}):
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.check_secret_dir(theirs)
+                schedule.check_secret_dir(schedule.SecretPath(theirs))
         self.assertIn("protects only entries owned by you or root, but {} is owned by "
                       "uid {}".format(theirs, FOREIGN_UID), str(cm.exception))
         with self.owned_as({}):
-            self.assertIsNone(schedule.check_secret_dir(theirs))     # ours: accepted
+            self.assertIsNone(schedule.check_secret_dir(schedule.SecretPath(theirs)))     # ours: accepted
 
     def test_a_foreign_ancestor(self):
         theirs = self.folder("theirs", 0o755)
@@ -2788,7 +2793,7 @@ class TestSecretChainOwnersBySeam(SecretFolderCase):
         os.chmod(mine, 0o700)
         with self.owned_as({theirs: FOREIGN_UID}):
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.check_secret_dir(mine)
+                schedule.check_secret_dir(schedule.SecretPath(mine))
         self.assertIn("{} is owned by uid {} (neither you nor root)".format(
             theirs, FOREIGN_UID), str(cm.exception))
 
@@ -2800,11 +2805,11 @@ class TestSecretChainOwnersBySeam(SecretFolderCase):
         os.chmod(target, 0o600)
         with self.owned_as({target: FOREIGN_UID}):
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.open_secret_file(target)
+                schedule.open_secret_file(schedule.SecretPath(target))
             self.assertIn("owned by uid {}, not you".format(FOREIGN_UID),
                           str(cm.exception))
             with self.assertRaises(schedule.SecretDirError):
-                schedule.env_file_for_wrapper(target)
+                schedule.env_file_for_wrapper(schedule.SecretPath(target))
 
     def test_a_foreign_symlink(self):
         safe = self.folder("safe", 0o700)
@@ -2813,7 +2818,7 @@ class TestSecretChainOwnersBySeam(SecretFolderCase):
         os.symlink(safe, link)
         with self.owned_as({link: FOREIGN_UID}):
             with self.assertRaises(schedule.SecretDirError) as cm:
-                schedule.check_secret_dir(link)
+                schedule.check_secret_dir(schedule.SecretPath(link))
         self.assertIn("{} is a symlink owned by uid {}".format(link, FOREIGN_UID),
                       str(cm.exception))
 
@@ -2896,13 +2901,13 @@ class TestSecretSourcesVerified(SecretFolderCase):
             calls.append(str(p))
             return real_chmod(p, mode, *a, **kw)
         with mock.patch.object(schedule.os, "chmod", chmod):
-            schedule.write_env_file(target, NEW_TOKEN)
+            schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN)
         self.assertFalse([c for c in calls if ".tmp-" in c], calls)
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o600)
 
     def test_a_loose_env_file_is_refused_on_read(self):
         target = os.path.join(self.folder("cfg", 0o700), "token.env")
-        schedule.write_env_file(target, NEW_TOKEN)
+        schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN)
         os.chmod(target, 0o644)
         path = streams_file(self.tmp, token={"store": "env-file", "env_file": target})
         code, out, _err = self.run_cli(["token", "status", "--streams", path],
@@ -2928,8 +2933,8 @@ class TestPolicyTable(SecretFolderCase):
         return p
 
     def refused_on_read(self, path, needle):
-        for name, read in (("open", lambda: schedule.open_secret_file(path)),
-                           ("wrapper", lambda: schedule.env_file_for_wrapper(path))):
+        for name, read in (("open", lambda: schedule.open_secret_file(schedule.SecretPath(path))),
+                           ("wrapper", lambda: schedule.env_file_for_wrapper(schedule.SecretPath(path)))):
             with self.subTest(read=name):
                 with self.assertRaises(schedule.SecretDirError) as cm:
                     read()
@@ -2937,7 +2942,7 @@ class TestPolicyTable(SecretFolderCase):
 
     def refused_on_write(self, path, needle):
         with self.assertRaises(schedule.SecretDirError) as cm:
-            schedule.write_env_file(path, NEW_TOKEN)
+            schedule.write_env_file(schedule.SecretPath(path), NEW_TOKEN)
         self.assertIn(needle, str(cm.exception))
 
     def refused_on_import(self, path, needle):
@@ -3021,7 +3026,7 @@ class TestPolicyTable(SecretFolderCase):
                                      "(mode 777)".format(parent))
         self.refused_on_import(self.secret(parent, "app.pem", text=KEY_TEXT),
                                "is in {}, which is writable".format(parent))
-        notes = schedule.write_env_file(target, NEW_TOKEN)
+        notes = schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN)
         self.assertEqual(self.mode(parent), 0o700)
         self.assertIn("tightened {} from mode 777 to 700".format(parent), notes[0])
 
@@ -3040,17 +3045,17 @@ class TestPolicyTable(SecretFolderCase):
         self.refused_on_read(target, "is in {}, which is writable".format(sticky))
         self.refused_on_import(self.secret(sticky, "app.pem", text=KEY_TEXT),
                                "is in {}, which is writable".format(sticky))
-        notes = schedule.write_env_file(target, NEW_TOKEN)   # yours, not shared
+        notes = schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN)   # yours, not shared
         self.assertIn("tightened", notes[0])
 
     def test_parent_readable_tightened_on_write_and_import(self):
         parent = self.folder("parent", 0o755)
         target = self.secret(parent)
         messages = []
-        schedule.open_secret_file(target, messages=messages)   # read: a warning only
+        schedule.open_secret_file(schedule.SecretPath(target), messages=messages)   # read: a warning only
         self.assertIn("readable by group or others", messages[0])
         self.assertEqual(self.mode(parent), 0o755)
-        schedule.write_env_file(target, NEW_TOKEN)
+        schedule.write_env_file(schedule.SecretPath(target), NEW_TOKEN)
         self.assertEqual(self.mode(parent), 0o700)
         other = self.folder("other", 0o755)
         key = self.secret(other, "app.pem", text=KEY_TEXT)
@@ -3119,19 +3124,19 @@ class TestReviewFindingsRound3(SecretFolderCase):
             fh.write(KEY_TEXT)
         os.chmod(os.path.join(b, "app.pem"), 0o600)
         typed = os.path.join(a, "hop", "..", "app.pem")
-        r = schedule.resolve_secret_path(typed)
+        r = schedule.resolve_secret_path(schedule.SecretPath(typed))
         self.assertEqual((r.real, r.parent), (os.path.join(b, "app.pem"), b))
         with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(schedule.load_app_key({"private_key_file": typed},
+            self.assertEqual(schedule.load_app_key({"private_key_file": schedule.SecretPath(typed)},
                                                    isdir=lambda p: False),
                              ("pem", KEY_TEXT))
         # relative to the working directory, joined, never normalised
         old = os.getcwd()
         os.chdir(a)
         self.addCleanup(os.chdir, old)
-        self.assertEqual(schedule.resolve_secret_path("hop/../app.pem").real,
+        self.assertEqual(schedule.resolve_secret_path(schedule.SecretPath("hop/../app.pem")).real,
                          os.path.join(b, "app.pem"))
-        schedule.write_env_file(os.path.join(a, "hop", "..", "token.env"), NEW_TOKEN)
+        schedule.write_env_file(schedule.SecretPath(os.path.join(a, "hop", "..", "token.env")), NEW_TOKEN)
         self.assertTrue(os.path.isfile(os.path.join(b, "token.env")))
         self.assertFalse(os.path.exists(os.path.join(a, "token.env")))
         self.assertEqual((self.mode(a), self.mode(b)), (0o755, 0o700))
@@ -3151,7 +3156,7 @@ class TestReviewFindingsRound3(SecretFolderCase):
         os.symlink(env, os.path.join(private, "token.env"))
         # key read (runs, app-check)
         with self.assertRaises(schedule.AuthError) as cm:
-            schedule.load_app_key({"private_key_file": os.path.join(private, "app.pem")},
+            schedule.load_app_key({"private_key_file": schedule.SecretPath(os.path.join(private, "app.pem"))},
                                   isdir=lambda p: False)
         self.assertIn("is in {}, which is writable".format(sticky), str(cm.exception))
         # token status and the wrappers
@@ -3184,6 +3189,334 @@ class TestReviewFindingsRound3(SecretFolderCase):
         self.assertEqual(sec.items, {})
         self.assertIn("mode 666, writable by group or others", err.getvalue())
         self.assertEqual(self.mode(home), 0o755)                # shared: never chmod-ed
+
+
+class TestSecretPathType(SecretFolderCase):
+    """(b) The type carries the guarantee: a secret location is a SecretPath
+    (unresolved, as requested) that only the resolver turns into a
+    Resolved; every secret operation refuses a plain string."""
+
+    def test_every_secret_operation_refuses_a_plain_string(self):
+        target = os.path.join(self.folder("safe", 0o700), "token.env")
+        operations = {
+            "resolve_secret_path": lambda p: schedule.resolve_secret_path(p),
+            "verify_secret_chain": lambda p: schedule.verify_secret_chain(p),
+            "open_secret_file": lambda p: schedule.open_secret_file(p),
+            "env_file_for_wrapper": lambda p: schedule.env_file_for_wrapper(p),
+            "check_secret_dir": lambda p: schedule.check_secret_dir(p),
+            "secure_secret_dir": lambda p: schedule.secure_secret_dir(p),
+            "write_env_file": lambda p: schedule.write_env_file(p, NEW_TOKEN),
+            "load_app_key": lambda p: schedule.load_app_key({"private_key_file": p}),
+            "read_stored_token": lambda p: schedule.read_stored_token(
+                {"store": "env-file", "env_file": p}),
+        }
+        for name, op in operations.items():
+            with self.subTest(operation=name):
+                with self.assertRaises(TypeError) as cm:
+                    op(target)
+                self.assertIn("SecretPath", str(cm.exception))
+        self.assertFalse(os.path.exists(target))              # nothing was written
+
+    def test_only_the_resolver_creates_a_resolved_location(self):
+        with self.assertRaises(TypeError):
+            schedule.Resolved("/x", None, "/", None)
+        r = schedule.resolve_secret_path(schedule.SecretPath(self.tmp), final="dir")
+        self.assertIsInstance(r, schedule.Resolved)
+
+    def test_a_secret_path_keeps_its_components(self):
+        sp = schedule.SecretPath("a/hop/../token.env", "/base")
+        self.assertEqual(sp.requested, "/base/a/hop/../token.env")   # nothing collapsed
+        self.assertEqual(schedule.SecretPath("/abs/x/../y").requested, "/abs/x/../y")
+        home = os.path.expanduser("~")
+        self.assertEqual(schedule.SecretPath("~/k.pem").requested,
+                         os.path.join(home, "k.pem"))
+
+
+class TestLookupErrors(SecretFolderCase):
+    """Finding 2: every lookup error on a secret path is a SecretDirError
+    naming the component, and no secret-path command ends in a traceback."""
+
+    def test_permission_denied_on_a_component(self):
+        locked = self.folder("locked", 0o700)
+        target = os.path.join(locked, "token.env")
+        real_lstat = os.lstat
+
+        def lstat(p, *a, **kw):
+            if str(p) == target:
+                raise PermissionError(13, "Permission denied", str(p))
+            return real_lstat(p, *a, **kw)
+        with mock.patch.object(schedule.os, "lstat", lstat):
+            with self.assertRaises(schedule.SecretDirError) as cm:
+                schedule.resolve_secret_path(schedule.SecretPath(target))
+            self.assertIn("{} cannot be looked up: Permission denied".format(target),
+                          str(cm.exception))
+            self.assertIn("chmod u+x", str(cm.exception))
+            path = streams_file(self.tmp, token={"store": "env-file", "env_file": target})
+            for argv in (["token", "where", "--streams", path, "--field", "env-file"],
+                         ["token", "status", "--streams", path]):
+                with self.subTest(argv=argv[:2]):
+                    code, out, err = self.run_cli(argv, http_get=FakeAPI())
+                    self.assertEqual(code, 1)
+                    self.assertNotIn("Traceback", out + err)
+                    self.assertIn("Permission denied", out + err)
+
+    def test_not_a_directory_and_a_name_too_long(self):
+        safe = self.folder("safe", 0o700)
+        plain = os.path.join(safe, "plain")
+        with open(plain, "w") as fh:
+            fh.write("x")
+        with self.assertRaises(schedule.SecretDirError) as cm:
+            schedule.resolve_secret_path(schedule.SecretPath(os.path.join(plain, "t.env")))
+        self.assertIn("{} is not a directory".format(plain), str(cm.exception))
+        long_name = os.path.join(safe, "n" * 400, "token.env")
+        with self.assertRaises(schedule.SecretDirError) as cm:
+            schedule.resolve_secret_path(schedule.SecretPath(long_name))
+        self.assertIn("cannot be looked up", str(cm.exception))
+
+    def test_a_symlink_loop(self):
+        safe = self.folder("safe", 0o700)
+        os.symlink("loop2", os.path.join(safe, "loop1"))
+        os.symlink("loop1", os.path.join(safe, "loop2"))
+        with self.assertRaises(schedule.SecretDirError) as cm:
+            schedule.resolve_secret_path(schedule.SecretPath(os.path.join(safe, "loop1")))
+        self.assertIn("too many symlinks", str(cm.exception))
+
+    def test_main_never_ends_in_a_traceback_on_a_secret_path(self):
+        def boom(*a, **kw):
+            raise OSError(5, "Input/output error", "/dev/broken")
+        path = streams_file(self.tmp, token={"store": "env-file",
+                                             "env_file": os.path.join(self.tmp, "t.env")})
+        with mock.patch.object(schedule, "read_stored_token", boom):
+            code, out, err = self.run_cli(["token", "status", "--streams", path])
+        self.assertEqual(code, 1)
+        self.assertIn("schedule.py: error: Input/output error: /dev/broken", err)
+        self.assertNotIn("Traceback", out + err)
+
+
+class TestEveryCommandOnARealLayout(SecretFolderCase):
+    """(c) Each command end to end with the `a/hop/../x` layout (a/hop ->
+    b/child; the configured `a/hop/../token.env` is b/token.env, never
+    a/token.env) and with an unsearchable folder (a clean refusal for an
+    ordinary user; root may enter any folder and reads the file)."""
+
+    def setUp(self):
+        super().setUp()
+        self.real_token, self.decoy_token = "ghp_" + "R" * 36, "ghp_" + "D" * 36
+        self.real_key = KEY_TEXT
+        self.decoy_key = b"-----BEGIN PRIVATE KEY-----\ndecoy\n-----END PRIVATE KEY-----\n"
+        # the same layout twice: in the workspace (the env file's relative
+        # paths) and outside it (the app key, which must live outside)
+        self.a, self.b, self.locked = self.layout(self.ws)
+        self.out = os.path.join(self.tmp, "out")
+        self.ka, self.kb, self.klocked = self.layout(self.out)
+
+    def layout(self, root):
+        os.makedirs(root)
+        os.chmod(root, 0o700)
+        a, b = os.path.join(root, "a"), os.path.join(root, "b")
+        for d in (a, b, os.path.join(b, "child")):
+            os.makedirs(d)
+            os.chmod(d, 0o700)
+        os.symlink(os.path.join(b, "child"), os.path.join(a, "hop"))
+        locked = os.path.join(root, "locked")
+        os.makedirs(locked)
+        for folder, token, key in ((b, self.real_token, self.real_key),
+                                   (a, self.decoy_token, self.decoy_key),
+                                   (locked, self.real_token, self.real_key)):
+            for name, data in (("token.env", "GITHUB_TOKEN={}\n".format(token).encode()),
+                               ("app.pem", key)):
+                p = os.path.join(folder, name)
+                with open(p, "wb") as fh:
+                    fh.write(data)
+                os.chmod(p, 0o600)
+        os.chmod(locked, 0o600)                               # no search bit
+        self.addCleanup(os.chmod, locked, 0o700)
+        return a, b, locked
+
+    def token(self, path):
+        with open(path) as fh:
+            return fh.read().strip().split("=", 1)[1]
+
+    def assertCleanRefusalOrRoot(self, code, text, ok_as_root):
+        self.assertNotIn("Traceback", text)
+        if AS_ROOT:
+            ok_as_root()
+        else:
+            self.assertNotEqual(code, 0, text)
+            self.assertIn("cannot be looked up: Permission denied", text)
+
+    # --- token renew ------------------------------------------------------------
+
+    def test_renew_configured_and_on_the_command_line(self):
+        path = streams_file(self.tmp, token={"store": "env-file",
+                                             "env_file": "a/hop/../token.env"})
+        code, out, err = self.run_cli(["token", "renew", "--streams", path, "--no-browser"],
+                                      http_get=FakeAPI(), prompt=lambda t: NEW_TOKEN)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.token(os.path.join(self.b, "token.env")), NEW_TOKEN)
+        self.assertEqual(self.token(os.path.join(self.a, "token.env")), self.decoy_token)
+        old = os.getcwd()
+        os.chdir(self.ws)
+        self.addCleanup(os.chdir, old)
+        code, out, err = self.run_cli(["token", "renew", "--streams", path, "--no-browser",
+                                       "--env-file", "a/hop/../cli.env"],
+                                      http_get=FakeAPI(), prompt=lambda t: NEW_TOKEN)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isfile(os.path.join(self.b, "cli.env")))
+        self.assertFalse(os.path.exists(os.path.join(self.a, "cli.env")))
+
+    def test_renew_into_an_unsearchable_folder(self):
+        path = streams_file(self.tmp, token={"store": "env-file",
+                                             "env_file": "locked/token.env"})
+        code, out, err = self.run_cli(["token", "renew", "--streams", path, "--no-browser"],
+                                      http_get=FakeAPI(), prompt=lambda t: NEW_TOKEN)
+
+        def as_root():
+            self.assertEqual(code, 0, err)
+        self.assertCleanRefusalOrRoot(code, out + err, as_root)
+
+    # --- token status -----------------------------------------------------------
+
+    def test_status_reads_the_resolved_file(self):
+        api = FakeAPI()
+        path = streams_file(self.tmp, token={"store": "env-file",
+                                             "env_file": "a/hop/../token.env"})
+        code, out, _err = self.run_cli(["token", "status", "--streams", path], http_get=api)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([t for _u, t in api.calls], [self.real_token])
+
+    def test_status_in_an_unsearchable_folder(self):
+        api = FakeAPI()
+        path = streams_file(self.tmp, token={"store": "env-file",
+                                             "env_file": "locked/token.env"})
+        code, out, err = self.run_cli(["token", "status", "--streams", path], http_get=api)
+
+        def as_root():
+            self.assertEqual([t for _u, t in api.calls], [self.real_token])
+        self.assertCleanRefusalOrRoot(code, out + err, as_root)
+
+    # --- token where, through both wrappers ---------------------------------------
+
+    def run_wrapper(self, which, env_file):
+        skill = os.path.join(self.tmp, "skill-" + which)
+        os.makedirs(skill)
+        with open(os.path.join(skill, "schedule.py"), "w") as fh:
+            fh.write(WRAPPER_SHIM.format(skill=HERE))
+        path = streams_file(self.tmp, token={"store": "env-file", "env_file": env_file})
+        with open(os.path.join(HERE, "examples", which, "activity-gather.sh")) as fh:
+            text = fh.read().replace("__SKILL_DIR__", skill)
+        script = os.path.join(self.tmp, which + ".sh")
+        with open(script, "w") as fh:
+            fh.write(text.replace("__WORKSPACE__/streams.json", path))
+        seen = os.path.join(self.tmp, "seen-" + which)
+        env = {k: v for k, v in os.environ.items() if k not in ("GITHUB_TOKEN", "GH_TOKEN")}
+        env.update(HOME=self.tmp, AO_SEEN=seen, NOTIFY="0", USER=env.get("USER") or "t")
+        proc = subprocess.run(["sh", script], env=env, capture_output=True, text=True,
+                              cwd=self.tmp)
+        got = None
+        if os.path.exists(seen):
+            with open(seen) as fh:
+                got = fh.read()
+        return proc, got
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("git"), "needs sh and git")
+    def test_both_wrappers_source_the_resolved_file(self):
+        for which in ("cron", "launchd"):
+            with self.subTest(wrapper=which):
+                proc, got = self.run_wrapper(which, "a/hop/../token.env")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(got, self.real_token)
+
+    @unittest.skipUnless(shutil.which("sh") and shutil.which("git"), "needs sh and git")
+    def test_both_wrappers_with_an_unsearchable_folder(self):
+        for which in ("cron", "launchd"):
+            with self.subTest(wrapper=which):
+                proc, got = self.run_wrapper(which, "locked/token.env")
+                self.assertNotIn("Traceback", proc.stderr)
+                if AS_ROOT:
+                    self.assertEqual((proc.returncode, got), (0, self.real_token))
+                else:
+                    self.assertEqual(proc.returncode, 2, proc.stderr)
+                    self.assertIn("Permission denied", proc.stderr)
+                    self.assertIsNone(got)
+
+    # --- token app-check, token app-key --import, a run under the app store ---------
+
+    def signer(self):
+        self.signed_with = []
+
+        def sign(key, data):
+            self.signed_with.append(key)
+            return b"sig"
+        return sign
+
+    def test_app_check_and_a_run_sign_with_the_resolved_key(self):
+        path = streams_file(self.tmp, token={"store": "app", "client_id": "Iv23x",
+                                             "private_key_file": os.path.join(self.out, "a", "hop", "..", "app.pem"),
+                                             "probe_repo": "Azure/bicep-registry-modules"})
+        sign = self.signer()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = schedule.main(["token", "app-check", "--streams", path], api=FakeAppAPI(),
+                                 sign=sign, now=FakeClock().now)
+        self.assertEqual(code, 0, out.getvalue())
+        self.assertEqual(set(self.signed_with), {("pem", self.real_key)})
+        sign = self.signer()
+        code, _out, err = self.run_cli(["run", "--streams", path], runner=Runner(),
+                                       api=FakeAppAPI(), sign=sign, env={"PATH": "/bin"})
+        self.assertEqual(code, 0, err)
+        self.assertEqual(set(self.signed_with), {("pem", self.real_key)})
+
+    def test_app_check_and_a_run_with_an_unsearchable_folder(self):
+        path = streams_file(self.tmp, token={"store": "app", "client_id": "Iv23x",
+                                             "private_key_file": os.path.join(self.klocked, "app.pem"),
+                                             "probe_repo": "Azure/bicep-registry-modules"})
+        sign = self.signer()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = schedule.main(["token", "app-check", "--streams", path], api=FakeAppAPI(),
+                                 sign=sign, now=FakeClock().now)
+
+        def as_root():
+            self.assertEqual(code, 0, out.getvalue())
+        self.assertCleanRefusalOrRoot(code, out.getvalue() + err.getvalue(), as_root)
+        code, _out, err = self.run_cli(["run", "--streams", path], runner=Runner(),
+                                       api=FakeAppAPI(), sign=self.signer(),
+                                       env={"PATH": "/bin"})
+        self.assertNotIn("Traceback", err)
+        if not AS_ROOT:
+            self.assertEqual(code, 1)
+            attempt = self.status()["windows"]["2026-11"]["last_attempt"]
+            self.assertEqual(attempt["result"], "token_failed")
+            self.assertIn("Permission denied", attempt["auth_error"])
+
+    def test_app_key_import_reads_the_resolved_source(self):
+        import base64
+        old = os.getcwd()
+        os.chdir(self.out)
+        self.addCleanup(os.chdir, old)
+        cfg = streams_file(self.tmp, token={"store": "app", "client_id": "Iv23x",
+                                            "private_key_keychain_service": "app-key"})
+        sec = FakeSecurity()
+        code, _out, err = self.run_cli(["token", "app-key", "--streams", cfg,
+                                        "--import", "a/hop/../app.pem"], security=sec)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(base64.b64decode(sec.items["app-key"]), self.real_key)
+
+    def test_app_key_import_from_an_unsearchable_folder(self):
+        import base64
+        cfg = streams_file(self.tmp, token={"store": "app", "client_id": "Iv23x",
+                                            "private_key_keychain_service": "app-key"})
+        sec = FakeSecurity()
+        code, out, err = self.run_cli(["token", "app-key", "--streams", cfg, "--import",
+                                       os.path.join(self.klocked, "app.pem")], security=sec)
+
+        def as_root():
+            self.assertEqual(code, 0, err)
+            self.assertEqual(base64.b64decode(sec.items["app-key"]), self.real_key)
+        self.assertCleanRefusalOrRoot(code, out + err, as_root)
+        if not AS_ROOT:
+            self.assertEqual(sec.items, {})
 
 
 class TestOwnersStreams(unittest.TestCase):

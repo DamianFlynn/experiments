@@ -324,9 +324,17 @@ def load_streams(path):
     retention = raw.get("retention") or {}
     if not isinstance(retention, dict):
         raise ConfigError("streams file: 'retention' must be an object")
+    # The base the token block's relative paths are meant from: the same
+    # workspace, but joined and never normalised (abspath/normpath collapse
+    # `..` before symlinks are followed), for the secret resolver only.
+    streams_path = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
+    raw_ws = os.path.expanduser(raw["workspace"])
+    secret_base = raw_ws if os.path.isabs(raw_ws) else os.path.join(
+        os.path.dirname(streams_path), raw_ws)
     cfg = {
         "path": os.path.abspath(path),
         "workspace": workspace,
+        "secret_base": secret_base,
         "people": _resolve(workspace, people),
         "regather_days": _int(raw.get("regather_previous_month_days"),
                               "regather_previous_month_days", 0,
@@ -1499,11 +1507,14 @@ def token_settings(cfg, args=None):
     # directory: a streams-file path relative to the workspace, like the
     # file's other paths; a --env-file given on the command line relative to
     # the current directory.
-    workspace = cfg.get("workspace") or os.getcwd()
+    # Secret locations stay UNRESOLVED SecretPath values (never normpath /
+    # abspath: they collapse `..` before symlinks are followed); only
+    # resolve_secret_path turns them into real locations.
+    workspace = cfg.get("secret_base") or cfg.get("workspace") or os.getcwd()
     if getattr(args, "env_file", None):
-        env_file = os.path.abspath(os.path.expanduser(args.env_file))
+        env_file = SecretPath(args.env_file, os.getcwd())
     else:
-        env_file = _resolve(workspace, t.get("env_file") or DEFAULT_ENV_FILE)
+        env_file = SecretPath(t.get("env_file") or DEFAULT_ENV_FILE, workspace)
     return {"store": store,
             "env_file": env_file,
             "keychain_service": t.get("keychain_service") or DEFAULT_KEYCHAIN_SERVICE,
@@ -1511,10 +1522,10 @@ def token_settings(cfg, args=None):
             # the app route (store "app"): ids and where the key is, never the key
             "app_id": t.get("app_id"), "client_id": t.get("client_id"),
             "installation_id": t.get("installation_id"),
-            "private_key_file": _resolve(workspace, t["private_key_file"])
+            "private_key_file": SecretPath(t["private_key_file"], workspace)
             if t.get("private_key_file") else None,
             "private_key_keychain_service": t.get("private_key_keychain_service"),
-            "workspace": cfg.get("workspace")}
+            "workspace": cfg.get("secret_base") or cfg.get("workspace")}
 
 
 def run_security(argv, stdin_text=None):
@@ -1535,6 +1546,53 @@ def run_security(argv, stdin_text=None):
 
 class SecretDirError(ValueError):
     """A secret's path, folder or file is unsafe; the message names the fix."""
+
+
+class SecretPath:
+    """An UNRESOLVED secret location, as requested: the text as typed (only a
+    leading `~` expanded) and the folder a relative one is meant from (the
+    workspace for the streams file's paths, the working directory for a
+    command-line path). Nothing is normalised: `..` stays a component for
+    the resolver to follow through the real folders. resolve_secret_path is
+    the only thing that accepts it; every secret operation takes a
+    SecretPath (and resolves it) and refuses a plain string, so a normalised
+    string cannot reach one by accident."""
+
+    __slots__ = ("raw", "base")
+
+    def __init__(self, raw, base=None):
+        if isinstance(raw, SecretPath):
+            raw, base = raw.raw, raw.base
+        if not isinstance(raw, str) or not raw:
+            raise TypeError("a secret path is a non-empty string")
+        raw = os.path.expanduser(raw)
+        self.raw = raw
+        self.base = None if os.path.isabs(raw) else (base or os.getcwd())
+
+    @property
+    def requested(self):
+        """The absolute requested path: joined, never normalised."""
+        return self.raw if self.base is None else os.path.join(self.base, self.raw)
+
+    def __str__(self):
+        return self.requested
+
+    def __repr__(self):
+        return "SecretPath({!r})".format(self.requested)
+
+    def __eq__(self, other):
+        return isinstance(other, SecretPath) and self.requested == other.requested
+
+    def __hash__(self):
+        return hash(self.requested)
+
+
+def _need_secret_path(value, operation):
+    if not isinstance(value, SecretPath):
+        raise TypeError("{} takes a SecretPath (resolved by resolve_secret_path), not "
+                        "{}: a secret location is never handled as a plain string".format(
+                            operation, type(value).__name__))
+    return value
 
 
 def _shared_locations(workspace=None):
@@ -1577,6 +1635,9 @@ def _swappable(what, original, folder, mode, entry):
             folder, mode & 0o7777, entry, folder))
 
 
+_RESOLVER = object()        # the only key that creates a Resolved
+
+
 class Resolved:
     """Where a requested secret path really is (resolve_secret_path):
     `real` the resolved path of the last component, `st` its lstat (None when
@@ -1584,10 +1645,33 @@ class Resolved:
     None when that folder does not exist yet); `to_create` the real folders
     that a write would have to create, outermost first."""
 
-    def __init__(self, real, st, parent, parent_st, to_create=()):
+    def __init__(self, real, st, parent, parent_st, to_create=(), _by=None):
+        if _by is not _RESOLVER:
+            raise TypeError("a Resolved secret location is created only by "
+                            "resolve_secret_path")
         self.real, self.st = real, st
         self.parent, self.parent_st = parent, parent_st
         self.to_create = list(to_create)
+
+
+def _lstat(what, typed, p):
+    """lstat one component; a missing one raises FileNotFoundError (the
+    walk decides), any other lookup error (no search permission, not a
+    directory, a name too long, a loop) a SecretDirError naming it."""
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise _chain_error(what, typed, "{} cannot be looked up: {}. Fix: make every "
+                           "folder on the path searchable by you (`chmod u+x`), or use a "
+                           "path whose folders you can enter".format(
+                               p, exc.strerror or exc))
+
+
+def _lookup_error(what, typed, p, exc):
+    return _chain_error(what, typed, "{} cannot be looked up: {}".format(
+        p, exc.strerror or exc))
 
 
 def resolve_secret_path(path, what="the token", allow_missing=False, final="file"):
@@ -1644,12 +1728,10 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
     prints (no symlink left in it), between that check and their read."""
     import stat as statmod
     uid = _uid()
-    typed = os.path.expanduser(path)
-    if not os.path.isabs(typed):
-        typed = os.path.join(os.getcwd(), typed)       # joined, never normalised
+    typed = _need_secret_path(path, "resolve_secret_path").requested  # joined, never normalised
     pending = typed.split(os.sep)[1:]
     cur = os.sep
-    st_cur = os.lstat(cur)
+    st_cur = _lstat(what, typed, cur)
     if not _owner_ok(cur, st_cur, uid):
         raise _chain_error(what, typed, "/ is owned by uid {}".format(owner_of(cur, st_cur)))
     links = 0
@@ -1659,7 +1741,7 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
             continue
         if name == "..":
             cur = os.path.dirname(cur) or os.sep       # `cur` is real: exact
-            st_cur = os.lstat(cur)
+            st_cur = _lstat(what, typed, cur)
             continue
         nxt = os.path.join(cur, name)
         dmode = st_cur.st_mode
@@ -1669,7 +1751,7 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
         # is still a substitution point and is checked as one.
         last_of_file = final == "file" and not [p for p in pending if p not in ("", ".")]
         try:
-            st = os.lstat(nxt)
+            st = _lstat(what, typed, nxt)
         except FileNotFoundError:
             if not allow_missing:
                 raise _chain_error(what, typed, "{} does not exist".format(nxt))
@@ -1682,9 +1764,10 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
                 raise _chain_error(what, typed, "the path goes up (`..`) through {}, "
                                    "which does not exist".format(nxt))
             if not rest:
-                return Resolved(nxt, None, cur, st_cur)
+                return Resolved(nxt, None, cur, st_cur, _by=_RESOLVER)
             folders = [os.path.join(nxt, *rest[:i]) for i in range(len(rest))]
-            return Resolved(os.path.join(nxt, *rest), None, folders[-1], None, folders)
+            return Resolved(os.path.join(nxt, *rest), None, folders[-1], None, folders,
+                            _by=_RESOLVER)
         # may anyone but the user or root replace `nxt` inside `cur`?
         is_link = statmod.S_ISLNK(st.st_mode)
         if dmode & 0o022 and (is_link or not last_of_file):
@@ -1706,10 +1789,13 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
                     "{} is a symlink owned by uid {} (neither you nor root): its owner "
                     "can point it anywhere. Fix: use the real path, or a link you own".format(
                         nxt, owner_of(nxt, st)))
-            target = os.readlink(nxt)
+            try:
+                target = os.readlink(nxt)
+            except OSError as exc:
+                raise _lookup_error(what, typed, nxt, exc)
             if os.path.isabs(target):
                 pending = target.split(os.sep)[1:] + pending
-                cur, st_cur = os.sep, os.lstat(os.sep)
+                cur, st_cur = os.sep, _lstat(what, typed, os.sep)
             else:
                 pending = target.split(os.sep) + pending  # from the link's folder
             continue
@@ -1724,11 +1810,12 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
                 "root".format(nxt, owner_of(nxt, st)))
         cur, st_cur = nxt, st
     parent = os.path.dirname(cur) or os.sep
-    return Resolved(cur, st_cur, parent, os.lstat(parent))
+    return Resolved(cur, st_cur, parent, _lstat(what, typed, parent), _by=_RESOLVER)
 
 
 def verify_secret_chain(path, what="the token", allow_missing=False):
     """(real path, lstat or None) of a secret path: resolve_secret_path."""
+    _need_secret_path(path, "verify_secret_chain")
     r = resolve_secret_path(path, what, allow_missing)
     return r.real, r.st
 
@@ -1806,6 +1893,7 @@ def open_secret_file(path, what="the token", folder="read", readable="refuse",
     resolved path once without following a final symlink and check the
     handle (the same file the walk saw; the file rule again). Returns
     (bytes, fstat); the folder and file messages go to `messages`."""
+    _need_secret_path(path, "open_secret_file")
     import stat as statmod
     r = resolve_secret_path(path, what)
     notes = _folder_rule(r.parent, r.parent_st, folder, workspace, what)
@@ -1841,6 +1929,7 @@ def env_file_for_wrapper(path, messages=None):
     folder rule on its resolved parent, the file rule (mode 600) on the
     resolved file. A missing file comes back as its real would-be path (the
     wrapper then reports it missing)."""
+    _need_secret_path(path, "env_file_for_wrapper")
     r = resolve_secret_path(path, "the token", allow_missing=True)
     if r.parent_st is not None:
         notes = _folder_rule(r.parent, r.parent_st, "read", None, "the token")
@@ -1854,6 +1943,7 @@ def env_file_for_wrapper(path, messages=None):
 def check_secret_dir(directory, workspace=None, what="the token"):
     """Read paths: resolve the folder, then apply the read folder rule to the
     RESOLVED folder. Returns a warning (or None); raises SecretDirError."""
+    _need_secret_path(directory, "check_secret_dir")
     import stat as statmod
     r = resolve_secret_path(directory, what, allow_missing=True, final="dir")
     if r.st is None:
@@ -1875,6 +1965,7 @@ def secure_secret_dir(directory, workspace=None, what="the token"):
     folder that passes the directory rule; apply the write folder rule to the
     RESOLVED folder (tighten when yours and not shared, else refuse a
     writable one, warn about a readable one). Returns the messages."""
+    _need_secret_path(directory, "secure_secret_dir")
     import stat as statmod
     r = resolve_secret_path(directory, what, allow_missing=True, final="dir")
     if r.st is None:
@@ -1904,6 +1995,7 @@ def write_env_file(path, token, workspace=None):
     owner and type checks, and the new mode-600 file is created O_EXCL and
     O_NOFOLLOW in that resolved parent, its mode set on the handle, fsynced
     and renamed over the resolved file. Returns the messages to print."""
+    _need_secret_path(path, "write_env_file")
     import stat as statmod
     r = resolve_secret_path(path, "the token", allow_missing=True)
     if r.parent_st is None:
@@ -2012,9 +2104,10 @@ def read_stored_token(settings, security=run_security, messages=None):
     open handle, as the wrappers require); an unsafe path, folder or mode
     raises SecretDirError. Folder warnings go to `messages`."""
     if settings["store"] == "env-file":
-        if not os.path.lexists(settings["env_file"]):
+        location = _need_secret_path(settings["env_file"], "read_stored_token")
+        if resolve_secret_path(location, "the token", allow_missing=True).st is None:
             return None
-        data, _st = open_secret_file(settings["env_file"], "the token",
+        data, _st = open_secret_file(location, "the token",
                                      workspace=settings.get("workspace"),
                                      messages=messages)
         for line in data.decode("utf-8", "replace").splitlines():
@@ -2076,11 +2169,17 @@ def wrapper_mismatch(cfg, settings):
                 "--store {}: the wrappers follow the streams file; set token.store to "
                 "{!r} there".format(configured["store"], settings["store"],
                                     settings["store"]))
-    if settings["store"] == "env-file" and \
-            os.path.abspath(settings["env_file"]) != os.path.abspath(configured["env_file"]):
-        return ("the token was written to {} but the streams file's token.env_file is {}: "
-                "the wrappers read the streams file; set token.env_file to match".format(
-                    settings["env_file"], configured["env_file"]))
+    if settings["store"] == "env-file":
+        # compared where they really are (one resolution step each)
+        def real(location):
+            try:
+                return resolve_secret_path(location, allow_missing=True).real
+            except SecretDirError:
+                return location.requested
+        if real(settings["env_file"]) != real(configured["env_file"]):
+            return ("the token was written to {} but the streams file's token.env_file is "
+                    "{}: the wrappers read the streams file; set token.env_file to "
+                    "match".format(settings["env_file"], configured["env_file"]))
     return None
 
 
@@ -2182,13 +2281,15 @@ def load_app_key(settings, security=run_security, isdir=os.path.isdir):
     item (base64 of the PEM, see `token app-key`)."""
     path = settings.get("private_key_file")
     if path:
-        if not os.path.lexists(path):
-            raise AuthError("the app's private key file {} does not exist".format(path))
+        _need_secret_path(path, "load_app_key")
         what = "the app's private key"
         try:
-            real = resolve_secret_path(path, what).real
+            resolved = resolve_secret_path(path, what, allow_missing=True)
         except SecretDirError as exc:
             raise AuthError(str(exc))
+        if resolved.st is None:
+            raise AuthError("the app's private key file {} does not exist".format(path))
+        real = resolved.real
         if settings.get("workspace") and _inside(real, settings["workspace"]):
             raise AuthError("the app's private key file {} is inside the workspace; "
                             "keep it outside (e.g. ~/.config/activity-overview/)".format(real))
@@ -2442,8 +2543,16 @@ def app_key_import(settings, path, security=run_security):
         sys.stderr.write("schedule.py: error: set token.private_key_keychain_service in "
                          "the streams file first\n")
         return EXIT_USAGE
-    path = os.path.expanduser(path)
-    if not os.path.lexists(path):
+    # the command line's path, unresolved: relative to the working directory,
+    # nothing normalised; the resolver alone decides where it really is
+    path = SecretPath(path, os.getcwd())
+    try:
+        missing = resolve_secret_path(path, "the app's private key",
+                                      allow_missing=True).st is None
+    except SecretDirError as exc:
+        sys.stderr.write("token app-key: {}. Nothing was imported.\n".format(exc))
+        return EXIT_FAILED
+    if missing:
         sys.stderr.write("token app-key: {} does not exist\n".format(path))
         return EXIT_FAILED
     # the bytes that become the stored key are read through the one
@@ -3150,6 +3259,13 @@ def main(argv=None, **seams):
     except ConfigError as exc:
         sys.stderr.write("schedule.py: error: {}\n".format(exc))
         return EXIT_USAGE
+    except (SecretDirError, AuthError, KeychainWriteError, OSError) as exc:
+        # a secret path, the app key or the keychain: the plain reason, never
+        # a traceback (each command handles the cases it expects first)
+        sys.stderr.write("schedule.py: error: {}\n".format(
+            exc if not isinstance(exc, OSError) or not exc.strerror else
+            "{}{}".format(exc.strerror, ": " + exc.filename if exc.filename else "")))
+        return EXIT_FAILED
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
     for w in out.get("warnings") or []:
         sys.stderr.write("latest: WARNING: {}\n".format(w))

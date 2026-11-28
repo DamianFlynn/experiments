@@ -326,6 +326,19 @@ wrappers. *Write paths*: `token renew` (the env file is written fresh). *Import*
 | The resolved file | yours, else **refuse**; a regular file only, else **refuse** | **refuse** (read, import; a write replaces it with a fresh mode-600 file) | read: **refuse** (mode 600 required); import: warn | — |
 
 Further rules:
+- **Secret paths stay unresolved until the resolver.** `token.env_file`,
+  `token.private_key_file`, `--env-file` and `--import` are kept exactly as written:
+  joined with the workspace (as written in the streams file, itself not normalised) or the
+  working directory, with `..` left as a component. No `abspath` or `normpath` ever touches
+  them. In the code they travel as a `SecretPath` value that only the resolver accepts.
+  Every secret operation refuses a plain string, which a test checks. So
+  `a/hop/../token.env` with `a/hop` → `b/child` is `b/token.env` for every command:
+  renewal, status, the wrappers, app-check, the import and the runs.
+- **Lookup errors are refusals.** A folder on the path that you cannot search, a component
+  that is not a directory, a name too long, or a symlink loop gives a refusal naming the
+  component and the fix (e.g. `… cannot be looked up: Permission denied. Fix: make every
+  folder on the path searchable by you`). No secret-path command ends in a traceback: the
+  plain reason is printed and the exit status is non-zero.
 - **Never chmod-ed:** shared folders (your home directory, `/`, the temporary directories,
   the workspace), a folder that is not yours, and any directory above the parent.
 - **Missing folders:** a write creates them mode 700, only inside a folder that passes the
