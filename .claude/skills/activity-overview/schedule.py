@@ -236,8 +236,17 @@ def _check_flags(flags, what):
 
 
 def _resolve(base, path):
+    """A configured (non-secret) path as the kernel resolves it, once: a
+    leading `~` expanded, a relative path joined with `base`, then every
+    symlink followed component by component with `..` taken after it
+    (os.path.realpath; never os.path.normpath, which would collapse `..`
+    lexically first and name a different directory than the kernel). The
+    workspace, the people registry, manifests and the plugin cache all get
+    their one real location this way, used by the runner and by every
+    check alike. Secret paths are not resolved here: they stay SecretPath
+    values for resolve_secret_path."""
     path = os.path.expanduser(path)
-    return os.path.normpath(path if os.path.isabs(path) else os.path.join(base, path))
+    return os.path.realpath(path if os.path.isabs(path) else os.path.join(base, path))
 
 
 def _int(value, what, minimum=0, default=None, allow_none=False):
@@ -314,7 +323,14 @@ def load_streams(path):
         raise ConfigError("streams file: the top level must be an object")
     if raw.get("version", 1) != 1:
         raise ConfigError("streams file: version must be 1")
-    base = os.path.dirname(os.path.abspath(path))
+    # ONE answer to "which directory is the workspace" for the whole program:
+    # resolved once here as the kernel would (_resolve: realpath, never a
+    # lexical normpath), and that real path is what the runner writes stores,
+    # the lock, logs and status into, what relative secret paths are joined
+    # to, and what the "inside the workspace" and never-chmod-a-shared-folder
+    # checks compare with. The streams file's own folder likewise.
+    streams_file = os.path.realpath(path)
+    base = os.path.dirname(streams_file)
     if not isinstance(raw.get("workspace"), str) or not raw["workspace"].strip():
         raise ConfigError("streams file: 'workspace' (the data directory) is required")
     workspace = _resolve(base, raw["workspace"])
@@ -324,17 +340,9 @@ def load_streams(path):
     retention = raw.get("retention") or {}
     if not isinstance(retention, dict):
         raise ConfigError("streams file: 'retention' must be an object")
-    # The base the token block's relative paths are meant from: the same
-    # workspace, but joined and never normalised (abspath/normpath collapse
-    # `..` before symlinks are followed), for the secret resolver only.
-    streams_path = path if os.path.isabs(path) else os.path.join(os.getcwd(), path)
-    raw_ws = os.path.expanduser(raw["workspace"])
-    secret_base = raw_ws if os.path.isabs(raw_ws) else os.path.join(
-        os.path.dirname(streams_path), raw_ws)
     cfg = {
-        "path": os.path.abspath(path),
+        "path": streams_file,
         "workspace": workspace,
-        "secret_base": secret_base,
         "people": _resolve(workspace, people),
         "regather_days": _int(raw.get("regather_previous_month_days"),
                               "regather_previous_month_days", 0,
@@ -1509,8 +1517,10 @@ def token_settings(cfg, args=None):
     # the current directory.
     # Secret locations stay UNRESOLVED SecretPath values (never normpath /
     # abspath: they collapse `..` before symlinks are followed); only
-    # resolve_secret_path turns them into real locations.
-    workspace = cfg.get("secret_base") or cfg.get("workspace") or os.getcwd()
+    # resolve_secret_path turns them into real locations. A relative one is
+    # joined with the workspace's one real path (load_streams), the same
+    # directory the runner works in and the checks compare with.
+    workspace = cfg.get("workspace") or os.getcwd()
     if getattr(args, "env_file", None):
         env_file = SecretPath(args.env_file, os.getcwd())
     else:
@@ -1525,7 +1535,7 @@ def token_settings(cfg, args=None):
             "private_key_file": SecretPath(t["private_key_file"], workspace)
             if t.get("private_key_file") else None,
             "private_key_keychain_service": t.get("private_key_keychain_service"),
-            "workspace": cfg.get("secret_base") or cfg.get("workspace")}
+            "workspace": cfg.get("workspace")}
 
 
 def run_security(argv, stdin_text=None):

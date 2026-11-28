@@ -62,7 +62,7 @@ directory; every other path is relative to the workspace. `~` is expanded.
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `version` | `1` | `1` | schema version |
-| `workspace` | path | **required** | the data directory (§2) |
+| `workspace` | path | **required** | the data directory (§2); resolved once to its real path when the file is loaded (symlinks followed as the kernel does), and that one directory is used by the runner and by every check (§7) |
 | `people` | path | `people.json` | the shared people registry, passed to every gather as `--people` |
 | `regather_previous_month_days` | int ≥ 0 | `7` | during the first N days of a month the previous month is gathered again, so a closed month ends in its final state (0: never) |
 | `stale_after_hours` | int ≥ 1 | `36` | `latest` refuses an open month whose last success is older |
@@ -326,10 +326,22 @@ wrappers. *Write paths*: `token renew` (the env file is written fresh). *Import*
 | The resolved file | yours, else **refuse**; a regular file only, else **refuse** | **refuse** (read, import; a write replaces it with a fresh mode-600 file) | read: **refuse** (mode 600 required); import: warn | — |
 
 Further rules:
+- **One workspace.** The streams file's `workspace` is resolved **once**, when the file is
+  loaded, as the kernel resolves it: symlinks are followed component by component and `..`
+  after them, never collapsed lexically first. That one real directory is used for
+  everything:
+  - where the runner writes stores, the lock, logs and status;
+  - what relative secret paths are joined to;
+  - what the "inside the workspace" refusal and the never-chmod-a-shared-folder rule
+    compare with.
+
+  A workspace path that contains a symlink keeps working and points at the same real
+  directory as before (`a/hop/..` with `a/hop` → `b/child` is `b`). The people registry,
+  manifests and the plugin cache are resolved the same way.
 - **Secret paths stay unresolved until the resolver.** `token.env_file`,
   `token.private_key_file`, `--env-file` and `--import` are kept exactly as written:
-  joined with the workspace (as written in the streams file, itself not normalised) or the
-  working directory, with `..` left as a component. No `abspath` or `normpath` ever touches
+  joined with the workspace's real path or the working directory, with `..` left as a
+  component. No `abspath` or `normpath` ever touches
   them. In the code they travel as a `SecretPath` value that only the resolver accepts.
   Every secret operation refuses a plain string, which a test checks. So
   `a/hop/../token.env` with `a/hop` → `b/child` is `b/token.env` for every command:

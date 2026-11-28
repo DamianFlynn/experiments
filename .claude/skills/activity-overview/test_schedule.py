@@ -123,7 +123,9 @@ class Runner:
 
 class Case(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="ao-sched-")
+        # the real path: the workspace is resolved to its real path at load, so
+        # the tests compare with real paths (on macOS /tmp is a symlink)
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="ao-sched-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.ws = os.path.join(self.tmp, "ws")
 
@@ -3517,6 +3519,120 @@ class TestEveryCommandOnARealLayout(SecretFolderCase):
         self.assertCleanRefusalOrRoot(code, out + err, as_root)
         if not AS_ROOT:
             self.assertEqual(sec.items, {})
+
+
+class TestOneWorkspace(SecretFolderCase):
+    """Review: there is ONE answer to "which directory is the workspace". It
+    is resolved once at load as the kernel would; the runner (stores, lock,
+    logs, status), relative secret paths and the security checks all use
+    that one real path. Layout: a/hop -> b/child, `workspace: a/hop/..`,
+    which the kernel takes to b (a lexical normpath would say a)."""
+
+    def setUp(self):
+        super().setUp()
+        self.a = self.folder("a", 0o700)
+        self.b = self.folder("b", 0o700)
+        os.makedirs(os.path.join(self.b, "child"))
+        os.symlink(os.path.join(self.b, "child"), os.path.join(self.a, "hop"))
+
+    def streams(self, **token):
+        data = {"version": 1, "workspace": "a/hop/..",
+                "streams": [{"id": "demo", "kind": "repo", "owner": "o", "repo": "r"}]}
+        if token:
+            data["token"] = token
+        path = os.path.join(self.tmp, "streams.json")
+        with open(path, "w") as fh:
+            json.dump(data, fh)
+        return path
+
+    def test_the_workspace_is_the_real_directory(self):
+        cfg = schedule.load_streams(self.streams())
+        self.assertEqual(cfg["workspace"], self.b)
+        self.assertEqual(cfg["people"], os.path.join(self.b, "people.json"))
+
+    def test_stores_lock_status_and_logs_go_to_the_real_workspace(self):
+        path = self.streams()
+        seen_lock = []
+
+        def gather(argv):
+            seen_lock.append(os.path.exists(os.path.join(self.b, schedule.LOCK_NAME)))
+            return 0, "", ""
+        code, _out, err = self.run_cli(["run", "--streams", path],
+                                       runner=Runner(gather=gather))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(seen_lock, [True])                 # the lock was in b
+        self.assertTrue(os.path.isfile(os.path.join(self.b, "demo", "stores", "2026-11.db")))
+        self.assertTrue(os.path.isfile(os.path.join(self.b, "demo", "status.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.b, "status.json")))
+        self.assertTrue(os.listdir(os.path.join(self.b, "logs")))
+        self.assertEqual(sorted(os.listdir(self.a)), ["hop"])   # nothing written in a
+
+    def test_relative_secret_paths_are_joined_to_the_real_workspace(self):
+        path = self.streams(store="env-file", env_file="token.env")
+        cfg = schedule.load_streams(path)
+        self.assertEqual(schedule.token_settings(cfg)["env_file"].requested,
+                         os.path.join(self.b, "token.env"))
+        code, out, err = self.run_cli(["token", "renew", "--streams", path, "--no-browser"],
+                                      http_get=FakeAPI(), prompt=lambda t: NEW_TOKEN)
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isfile(os.path.join(self.b, "token.env")))
+        self.assertFalse(os.path.exists(os.path.join(self.a, "token.env")))
+        code, out, _err = self.run_cli(["token", "where", "--streams", path,
+                                        "--field", "env-file"])
+        self.assertEqual((code, out.strip()), (0, os.path.join(self.b, "token.env")))
+
+    def test_a_key_inside_the_real_workspace_is_refused(self):
+        inside = self.folder(os.path.join("b", "keys"), 0o700)
+        key = os.path.join(inside, "app.pem")
+        with open(key, "wb") as fh:
+            fh.write(KEY_TEXT)
+        os.chmod(key, 0o600)
+        cfg = schedule.load_streams(self.streams(store="app", client_id="x",
+                                                 private_key_file=key))
+        with self.assertRaises(schedule.AuthError) as cm:
+            schedule.load_app_key(schedule.token_settings(cfg), isdir=lambda p: False)
+        self.assertIn("is inside the workspace", str(cm.exception))
+        # the same key reached through a's symlink is still inside b
+        via_a = os.path.join(self.a, "hop", "..", "keys", "app.pem")
+        cfg = schedule.load_streams(self.streams(store="app", client_id="x",
+                                                 private_key_file=via_a))
+        with self.assertRaises(schedule.AuthError) as cm:
+            schedule.load_app_key(schedule.token_settings(cfg), isdir=lambda p: False)
+        self.assertIn("is inside the workspace", str(cm.exception))
+
+    def test_the_real_workspace_is_never_chmodded(self):
+        os.chmod(self.b, 0o755)
+        path = self.streams(store="env-file", env_file="token.env")
+        code, out, err = self.run_cli(["token", "renew", "--streams", path, "--no-browser"],
+                                      http_get=FakeAPI(), prompt=lambda t: NEW_TOKEN)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.mode(self.b), 0o755)           # shared: not tightened
+        self.assertIn("is a shared location, so its mode is not changed", err)
+        # importing a key that sits directly in the real workspace: never chmod-ed
+        key = os.path.join(self.b, "app.pem")
+        with open(key, "wb") as fh:
+            fh.write(KEY_TEXT)
+        os.chmod(key, 0o600)
+        cfg_path = self.streams(store="app", client_id="x",
+                                private_key_keychain_service="app-key")
+        code, _out, err = self.run_cli(["token", "app-key", "--streams", cfg_path,
+                                        "--import", key], security=FakeSecurity())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.mode(self.b), 0o755)
+
+    def test_an_existing_symlinked_workspace_keeps_its_real_directory(self):
+        real = self.folder("data", 0o700)
+        os.symlink(real, os.path.join(self.tmp, "ws-link"))
+        path = os.path.join(self.tmp, "streams.json")
+        with open(path, "w") as fh:
+            json.dump({"version": 1, "workspace": "ws-link",
+                       "streams": [{"id": "demo", "kind": "repo", "owner": "o",
+                                    "repo": "r"}]}, fh)
+        cfg = schedule.load_streams(path)
+        self.assertEqual(cfg["workspace"], real)
+        code, _out, err = self.run_cli(["run", "--streams", path])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(os.path.isfile(os.path.join(real, "demo", "stores", "2026-11.db")))
 
 
 class TestOwnersStreams(unittest.TestCase):
