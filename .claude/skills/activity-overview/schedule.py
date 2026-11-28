@@ -236,8 +236,17 @@ def _check_flags(flags, what):
 
 
 def _resolve(base, path):
+    """A configured (non-secret) path as the kernel resolves it, once: a
+    leading `~` expanded, a relative path joined with `base`, then every
+    symlink followed component by component with `..` taken after it
+    (os.path.realpath; never os.path.normpath, which would collapse `..`
+    lexically first and name a different directory than the kernel). The
+    workspace, the people registry, manifests and the plugin cache all get
+    their one real location this way, used by the runner and by every
+    check alike. Secret paths are not resolved here: they stay SecretPath
+    values for resolve_secret_path."""
     path = os.path.expanduser(path)
-    return os.path.normpath(path if os.path.isabs(path) else os.path.join(base, path))
+    return os.path.realpath(path if os.path.isabs(path) else os.path.join(base, path))
 
 
 def _int(value, what, minimum=0, default=None, allow_none=False):
@@ -314,7 +323,14 @@ def load_streams(path):
         raise ConfigError("streams file: the top level must be an object")
     if raw.get("version", 1) != 1:
         raise ConfigError("streams file: version must be 1")
-    base = os.path.dirname(os.path.abspath(path))
+    # ONE answer to "which directory is the workspace" for the whole program:
+    # resolved once here as the kernel would (_resolve: realpath, never a
+    # lexical normpath), and that real path is what the runner writes stores,
+    # the lock, logs and status into, what relative secret paths are joined
+    # to, and what the "inside the workspace" and never-chmod-a-shared-folder
+    # checks compare with. The streams file's own folder likewise.
+    streams_file = os.path.realpath(path)
+    base = os.path.dirname(streams_file)
     if not isinstance(raw.get("workspace"), str) or not raw["workspace"].strip():
         raise ConfigError("streams file: 'workspace' (the data directory) is required")
     workspace = _resolve(base, raw["workspace"])
@@ -325,7 +341,7 @@ def load_streams(path):
     if not isinstance(retention, dict):
         raise ConfigError("streams file: 'retention' must be an object")
     cfg = {
-        "path": os.path.abspath(path),
+        "path": streams_file,
         "workspace": workspace,
         "people": _resolve(workspace, people),
         "regather_days": _int(raw.get("regather_previous_month_days"),
@@ -1499,11 +1515,16 @@ def token_settings(cfg, args=None):
     # directory: a streams-file path relative to the workspace, like the
     # file's other paths; a --env-file given on the command line relative to
     # the current directory.
+    # Secret locations stay UNRESOLVED SecretPath values (never normpath /
+    # abspath: they collapse `..` before symlinks are followed); only
+    # resolve_secret_path turns them into real locations. A relative one is
+    # joined with the workspace's one real path (load_streams), the same
+    # directory the runner works in and the checks compare with.
     workspace = cfg.get("workspace") or os.getcwd()
     if getattr(args, "env_file", None):
-        env_file = os.path.abspath(os.path.expanduser(args.env_file))
+        env_file = SecretPath(args.env_file, os.getcwd())
     else:
-        env_file = _resolve(workspace, t.get("env_file") or DEFAULT_ENV_FILE)
+        env_file = SecretPath(t.get("env_file") or DEFAULT_ENV_FILE, workspace)
     return {"store": store,
             "env_file": env_file,
             "keychain_service": t.get("keychain_service") or DEFAULT_KEYCHAIN_SERVICE,
@@ -1511,7 +1532,7 @@ def token_settings(cfg, args=None):
             # the app route (store "app"): ids and where the key is, never the key
             "app_id": t.get("app_id"), "client_id": t.get("client_id"),
             "installation_id": t.get("installation_id"),
-            "private_key_file": _resolve(workspace, t["private_key_file"])
+            "private_key_file": SecretPath(t["private_key_file"], workspace)
             if t.get("private_key_file") else None,
             "private_key_keychain_service": t.get("private_key_keychain_service"),
             "workspace": cfg.get("workspace")}
@@ -1524,27 +1545,510 @@ def run_security(argv, stdin_text=None):
     return proc.returncode, proc.stdout
 
 
-def write_env_file(path, token):
-    """Replace the env file atomically: a new mode-600 file in the same
-    directory (mode 700), fsynced, renamed over the old one."""
-    d = os.path.dirname(path)
-    if d:                      # a bare file name lives in the current directory
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    tmp = "{}.tmp-{}".format(path, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+# --- secrets on disk: one resolution step, one policy --------------------------------
+#
+# The token env file and the app's private key are only ever reached through
+# resolve_secret_path(): the path as typed is never used again once it is
+# resolved, and every rule below applies to the RESOLVED location (the real
+# file, its real parent folder) and to the open handle. The policy table is
+# the docstring of resolve_secret_path; docs/SCHEDULING.md 7 has the same.
+
+
+class SecretDirError(ValueError):
+    """A secret's path, folder or file is unsafe; the message names the fix."""
+
+
+class SecretPath:
+    """An UNRESOLVED secret location, as requested: the text as typed (only a
+    leading `~` expanded) and the folder a relative one is meant from (the
+    workspace for the streams file's paths, the working directory for a
+    command-line path). Nothing is normalised: `..` stays a component for
+    the resolver to follow through the real folders. resolve_secret_path is
+    the only thing that accepts it; every secret operation takes a
+    SecretPath (and resolves it) and refuses a plain string, so a normalised
+    string cannot reach one by accident."""
+
+    __slots__ = ("raw", "base")
+
+    def __init__(self, raw, base=None):
+        if isinstance(raw, SecretPath):
+            raw, base = raw.raw, raw.base
+        if not isinstance(raw, str) or not raw:
+            raise TypeError("a secret path is a non-empty string")
+        raw = os.path.expanduser(raw)
+        self.raw = raw
+        self.base = None if os.path.isabs(raw) else (base or os.getcwd())
+
+    @property
+    def requested(self):
+        """The absolute requested path: joined, never normalised."""
+        return self.raw if self.base is None else os.path.join(self.base, self.raw)
+
+    def __str__(self):
+        return self.requested
+
+    def __repr__(self):
+        return "SecretPath({!r})".format(self.requested)
+
+    def __eq__(self, other):
+        return isinstance(other, SecretPath) and self.requested == other.requested
+
+    def __hash__(self):
+        return hash(self.requested)
+
+
+def _need_secret_path(value, operation):
+    if not isinstance(value, SecretPath):
+        raise TypeError("{} takes a SecretPath (resolved by resolve_secret_path), not "
+                        "{}: a secret location is never handled as a plain string".format(
+                            operation, type(value).__name__))
+    return value
+
+
+def _shared_locations(workspace=None):
+    import tempfile
+    places = {os.path.expanduser("~"), os.sep, "/tmp", "/var/tmp", tempfile.gettempdir()}
+    if workspace:
+        places.add(workspace)
+    return {os.path.realpath(p) for p in places}
+
+
+MAX_SYMLINKS = 40
+
+
+def _uid():
+    return os.getuid() if hasattr(os, "getuid") else None
+
+
+def owner_of(path, st):
+    """The owner (uid) of `path` as lstat/fstat reported it in `st`. The one
+    seam for ownership: a test makes a single folder look foreign here while
+    every other component keeps its real owner."""
+    return st.st_uid
+
+
+def _owner_ok(path, st, uid):
+    return owner_of(path, st) in (uid, 0)
+
+
+def _chain_error(what, path, message):
+    return SecretDirError("{} ({}): {}".format(what, path, message))
+
+
+def _swappable(what, original, folder, mode, entry):
+    return _chain_error(
+        what, original,
+        "{} is writable by group or others (mode {:o}) without the sticky bit, so "
+        "another user can rename {} and put their own in its place. Fix: `chmod go-w "
+        "{}` if it is yours, or keep the file under folders only you and root can "
+        "change (e.g. ~/.config/activity-overview)".format(
+            folder, mode & 0o7777, entry, folder))
+
+
+_RESOLVER = object()        # the only key that creates a Resolved
+
+
+class Resolved:
+    """Where a requested secret path really is (resolve_secret_path):
+    `real` the resolved path of the last component, `st` its lstat (None when
+    missing); `parent` / `parent_st` the real folder that holds it (parent_st
+    None when that folder does not exist yet); `to_create` the real folders
+    that a write would have to create, outermost first."""
+
+    def __init__(self, real, st, parent, parent_st, to_create=(), _by=None):
+        if _by is not _RESOLVER:
+            raise TypeError("a Resolved secret location is created only by "
+                            "resolve_secret_path")
+        self.real, self.st = real, st
+        self.parent, self.parent_st = parent, parent_st
+        self.to_create = list(to_create)
+
+
+def _lstat(what, typed, p):
+    """lstat one component; a missing one raises FileNotFoundError (the
+    walk decides), any other lookup error (no search permission, not a
+    directory, a name too long, a loop) a SecretDirError naming it."""
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise _chain_error(what, typed, "{} cannot be looked up: {}. Fix: make every "
+                           "folder on the path searchable by you (`chmod u+x`), or use a "
+                           "path whose folders you can enter".format(
+                               p, exc.strerror or exc))
+
+
+def _lookup_error(what, typed, p, exc):
+    return _chain_error(what, typed, "{} cannot be looked up: {}".format(
+        p, exc.strerror or exc))
+
+
+def resolve_secret_path(path, what="the token", allow_missing=False, final="file"):
+    """Resolve the path of a secret (the token env file, the app's private
+    key; `final="dir"` for a folder meant to hold one, whose own parent is
+    then a directory on the path) by walking it component by component
+    from / WITHOUT normalising it first: a relative path is only joined with
+    the working directory, never passed through abspath/normpath, so `..`
+    is followed through the real folders after every symlink, as the kernel
+    does. Returns a Resolved; raises SecretDirError naming the component at
+    fault and the fix.
+
+    The policy, applied to the resolved location (R: read paths, i.e. runs,
+    `token status`, `token app-check`, `token where` for the wrappers;
+    W: `token renew`, which writes the env file fresh; I: `token app-key
+    --import`, whose source bytes are about to be trusted):
+
+    component             owner            g/o write              g/o read   sticky
+    --------------------  ---------------  ---------------------  ---------  -----------------
+    directory on the      you or root,     refuse (R, W, I),      accept     a g/o-writable dir
+      path (/ included)   else refuse      unless sticky (next)              with the sticky bit
+                                                                             is accepted when the
+                                                                             next entry is yours
+                                                                             or root's, else
+                                                                             refused
+    symlink on the path   you or root,     (a link's own mode     -          -
+      (a final one too)   else refuse      means nothing; its
+                                           folder is a directory
+                                           on the path, above)
+    parent folder of the  you or root      R: refuse.             R: warn.   no exception: a
+      resolved file       (as a directory  W: tighten to 700 if   W, I:      sticky g/o-writable
+                          on the path)     yours and not shared,  tighten    parent counts as
+                                           else refuse.           if yours   writable
+                                           I: refuse (no chmod    and not
+                                           makes bytes others     shared,
+                                           could write trusted)   else warn
+    the resolved file     you, else        R, I: refuse.          R: refuse  -
+                          refuse; regular  W: replaced by a       (mode 600
+                          file only        fresh mode-600 file    required).
+                                                                  I: warn
+
+    "Shared" folders are never chmod-ed: the home directory, /, the
+    temporary directories, the workspace. A folder a write has to create is
+    created mode 700 inside a folder that passes the directory rule (a
+    g/o-writable one only with the sticky bit). After the walk a secret is
+    opened once, without following a final symlink, and the open handle must
+    be the file the walk saw (same device and inode); the file rule is
+    checked again on that handle.
+
+    Not covered: access control lists (only mode bits and owners are read);
+    a root-owned directory someone else administers (root is trusted on the
+    whole path); a change by the user or root after the check; and the
+    wrappers, which source the env file by the real path `token where`
+    prints (no symlink left in it), between that check and their read."""
+    import stat as statmod
+    uid = _uid()
+    typed = _need_secret_path(path, "resolve_secret_path").requested  # joined, never normalised
+    pending = typed.split(os.sep)[1:]
+    cur = os.sep
+    st_cur = _lstat(what, typed, cur)
+    if not _owner_ok(cur, st_cur, uid):
+        raise _chain_error(what, typed, "/ is owned by uid {}".format(owner_of(cur, st_cur)))
+    links = 0
+    while pending:
+        name = pending.pop(0)
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = os.path.dirname(cur) or os.sep       # `cur` is real: exact
+            st_cur = _lstat(what, typed, cur)
+            continue
+        nxt = os.path.join(cur, name)
+        dmode = st_cur.st_mode
+        # the last component of a FILE request: its folder is the parent of
+        # the resolved file, judged by the stricter parent-folder rule
+        # (_folder_rule) instead of the directory rule below. A symlink there
+        # is still a substitution point and is checked as one.
+        # Anything left after this name, even an empty or `.` component (a
+        # trailing `/` or `/.`), means the kernel requires a DIRECTORY here
+        # (ENOTDIR otherwise); only a name with nothing after it is a file.
+        continues = bool(pending)
+        last_of_file = final == "file" and not continues
+        try:
+            st = _lstat(what, typed, nxt)
+        except FileNotFoundError:
+            if not allow_missing:
+                raise _chain_error(what, typed, "{} does not exist".format(nxt))
+            if final == "file":
+                names = [name] + pending
+                last_real = max(i for i, p in enumerate(names) if p not in ("", "."))
+                if last_real < len(names) - 1:
+                    raise _chain_error(what, typed, "a file's path cannot end with `/` "
+                                       "or `/.` (the kernel would require a directory)")
+            # a write creates what is missing inside `cur`: nobody else may be
+            # able to swap the new entry there (sticky: the new entry is ours)
+            if dmode & 0o022 and not dmode & statmod.S_ISVTX and not last_of_file:
+                raise _swappable(what, typed, cur, dmode, nxt)
+            rest = [p for p in pending if p not in ("", ".")]
+            if ".." in rest:
+                raise _chain_error(what, typed, "the path goes up (`..`) through {}, "
+                                   "which does not exist".format(nxt))
+            if not rest:
+                return Resolved(nxt, None, cur, st_cur, _by=_RESOLVER)
+            folders = [os.path.join(nxt, *rest[:i]) for i in range(len(rest))]
+            return Resolved(os.path.join(nxt, *rest), None, folders[-1], None, folders,
+                            _by=_RESOLVER)
+        # may anyone but the user or root replace `nxt` inside `cur`?
+        is_link = statmod.S_ISLNK(st.st_mode)
+        if dmode & 0o022 and (is_link or not last_of_file):
+            if not dmode & statmod.S_ISVTX:
+                raise _swappable(what, typed, cur, dmode, nxt)
+            if not _owner_ok(nxt, st, uid):
+                raise _chain_error(
+                    what, typed,
+                    "{} is writable by others with the sticky bit, which protects only "
+                    "entries owned by you or root, but {} is owned by uid {}".format(
+                        cur, nxt, owner_of(nxt, st)))
+        if is_link:
+            links += 1
+            if links > MAX_SYMLINKS:
+                raise _chain_error(what, typed, "too many symlinks")
+            if not _owner_ok(nxt, st, uid):
+                raise _chain_error(
+                    what, typed,
+                    "{} is a symlink owned by uid {} (neither you nor root): its owner "
+                    "can point it anywhere. Fix: use the real path, or a link you own".format(
+                        nxt, owner_of(nxt, st)))
+            try:
+                target = os.readlink(nxt)
+            except OSError as exc:
+                raise _lookup_error(what, typed, nxt, exc)
+            if os.path.isabs(target):
+                pending = target.split(os.sep)[1:] + pending
+                cur, st_cur = os.sep, _lstat(what, typed, os.sep)
+            else:
+                pending = target.split(os.sep) + pending  # from the link's folder
+            continue
+        if continues and not statmod.S_ISDIR(st.st_mode):
+            raise _chain_error(what, typed, "{} is not a directory, but the path continues "
+                               "after it (a trailing `/` or `/.` included)".format(nxt))
+        if statmod.S_ISDIR(st.st_mode) and not _owner_ok(nxt, st, uid):
+            raise _chain_error(
+                what, typed,
+                "{} is owned by uid {} (neither you nor root), who could replace "
+                "everything below it. Fix: keep the file under folders owned by you or "
+                "root".format(nxt, owner_of(nxt, st)))
+        cur, st_cur = nxt, st
+    parent = os.path.dirname(cur) or os.sep
+    return Resolved(cur, st_cur, parent, _lstat(what, typed, parent), _by=_RESOLVER)
+
+
+def verify_secret_chain(path, what="the token", allow_missing=False):
+    """(real path, lstat or None) of a secret path: resolve_secret_path."""
+    _need_secret_path(path, "verify_secret_chain")
+    r = resolve_secret_path(path, what, allow_missing)
+    return r.real, r.st
+
+
+def _folder_rule(folder, st, mode, workspace, what):
+    """The rule for the real folder that holds a secret (see the table in
+    resolve_secret_path). `mode` "read", "write" (a file about to be written
+    fresh: a writable folder of your own is tightened first), or "import"
+    (bytes about to be trusted: a writable folder is refused as on a read,
+    since tightening it now cannot make bytes someone else could have written
+    trustworthy; a readable one is tightened as on a write). Returns the
+    messages to show (tightened / warnings); raises SecretDirError."""
+    m = st.st_mode & 0o777
+    if not m & 0o077:
+        return []
+    if mode == "import":
+        mode = "read" if m & 0o022 else "write"
+    if mode == "write":
+        shared = folder in _shared_locations(workspace)
+        mine = owner_of(folder, st) == _uid()
+        if mine and not shared:
+            os.chmod(folder, 0o700)
+            return ["tightened {} from mode {:o} to 700 (it holds {})".format(
+                folder, m, what)]
+        why = "a shared location" if shared else "not your own folder"
+        if m & 0o022:
+            raise SecretDirError(
+                "{} would go in {}, which is writable by group or others (mode {:o}) and "
+                "is {}, so its mode is not changed: put the file in a private folder "
+                "such as ~/.config/activity-overview".format(what, folder, m, why))
+        return ["{}'s folder {} is readable by group or others (mode {:o}) and is {}, "
+                "so its mode is not changed; a private folder such as "
+                "~/.config/activity-overview would hide the file's name too".format(
+                    what, folder, m, why)]
+    if m & 0o022:
+        raise SecretDirError(
+            "{} is in {}, which is writable by group or others (mode {:o}): anyone who "
+            "can write the folder can replace the file. Fix: `chmod 700 {}` if it is "
+            "your own private folder, or move the file to one such as "
+            "~/.config/activity-overview (mode 700)".format(what, folder, m, folder))
+    return ["{}'s folder {} is readable by group or others (mode {:o}); the file itself "
+            "is private, but `chmod 700 {}` (or a private folder) hides its name "
+            "too".format(what, folder, m, folder)]
+
+
+def _file_rule(real, st, what, readable):
+    """The rule for the resolved secret file (see the table): regular, the
+    user's own, never writable by group or others; readable by them refused
+    (`readable` "refuse") or warned about ("warn"). Returns warnings."""
+    import stat as statmod
+    if not statmod.S_ISREG(st.st_mode):
+        raise _chain_error(what, real, "{} is not a regular file".format(real))
+    if owner_of(real, st) != _uid():
+        raise _chain_error(what, real, "{} is owned by uid {}, not you".format(
+            real, owner_of(real, st)))
+    m = st.st_mode & 0o777
+    if m & 0o022:
+        raise _chain_error(what, real, "{} is mode {:o}, writable by group or others: "
+                           "another user can overwrite it. Fix: `chmod 600` it (and "
+                           "check its content)".format(real, m))
+    if m & 0o055:
+        if readable == "warn":
+            return ["{} is mode {:o}, readable by others: `chmod 600` it, or delete it "
+                    "once it is no longer needed".format(real, m)]
+        raise _chain_error(what, real, "{} is mode {:o}, readable by group or others: "
+                           "`chmod 600` it".format(real, m))
+    return []
+
+
+def open_secret_file(path, what="the token", folder="read", readable="refuse",
+                     workspace=None, messages=None):
+    """Read a secret through the one resolution step: resolve the path, apply
+    the folder rule to the RESOLVED parent (`folder` "read", or "write" for
+    the import source), the file rule to the resolved file, then open the
+    resolved path once without following a final symlink and check the
+    handle (the same file the walk saw; the file rule again). Returns
+    (bytes, fstat); the folder and file messages go to `messages`."""
+    _need_secret_path(path, "open_secret_file")
+    import stat as statmod
+    r = resolve_secret_path(path, what)
+    notes = _folder_rule(r.parent, r.parent_st, folder, workspace, what)
+    _file_rule(r.real, r.st, what, readable)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(r.real, flags)
+    except OSError as exc:
+        raise _chain_error(what, path, "{} cannot be opened: {}".format(
+            r.real, exc.strerror or exc))
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (r.st.st_dev, r.st.st_ino) or \
+                not statmod.S_ISREG(st.st_mode):
+            raise _chain_error(what, path, "{} changed while it was being checked".format(
+                r.real))
+        notes += _file_rule(r.real, st, what, readable)
+        chunks = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+    finally:
+        os.close(fd)
+    if messages is not None:
+        messages.extend(notes)
+    return b"".join(chunks), st
+
+
+def env_file_for_wrapper(path, messages=None):
+    """The env file's real path, for a wrapper to source: resolved, the read
+    folder rule on its resolved parent, the file rule (mode 600) on the
+    resolved file. A missing file comes back as its real would-be path (the
+    wrapper then reports it missing)."""
+    _need_secret_path(path, "env_file_for_wrapper")
+    r = resolve_secret_path(path, "the token", allow_missing=True)
+    if r.parent_st is not None:
+        notes = _folder_rule(r.parent, r.parent_st, "read", None, "the token")
+        if messages is not None:
+            messages.extend(notes)
+    if r.st is not None:
+        _file_rule(r.real, r.st, "the token", "refuse")
+    return r.real
+
+
+def check_secret_dir(directory, workspace=None, what="the token"):
+    """Read paths: resolve the folder, then apply the read folder rule to the
+    RESOLVED folder. Returns a warning (or None); raises SecretDirError."""
+    _need_secret_path(directory, "check_secret_dir")
+    import stat as statmod
+    r = resolve_secret_path(directory, what, allow_missing=True, final="dir")
+    if r.st is None:
+        return None                      # a missing folder: the file check says so
+    if not statmod.S_ISDIR(r.st.st_mode):
+        raise _chain_error(what, r.real, "{} is not a directory".format(r.real))
+    notes = _folder_rule(r.real, r.st, "read", workspace, what)
+    return notes[0] if notes else None
+
+
+def _make_folders(folders):
+    for d in folders:
+        os.mkdir(d, 0o700)
+        os.chmod(d, 0o700)               # mkdir's mode is filtered by the umask
+
+
+def secure_secret_dir(directory, workspace=None, what="the token"):
+    """Write paths: resolve the folder; create what is missing (700) inside a
+    folder that passes the directory rule; apply the write folder rule to the
+    RESOLVED folder (tighten when yours and not shared, else refuse a
+    writable one, warn about a readable one). Returns the messages."""
+    _need_secret_path(directory, "secure_secret_dir")
+    import stat as statmod
+    r = resolve_secret_path(directory, what, allow_missing=True, final="dir")
+    if r.st is None:
+        _make_folders(r.to_create + [r.real])
+        resolve_secret_path(directory, what, final="dir")
+        return []
+    if not statmod.S_ISDIR(r.st.st_mode):
+        raise _chain_error(what, r.real, "{} is not a directory".format(r.real))
+    return _folder_rule(r.real, r.st, "write", workspace, what)
+
+
+_warned_dirs = set()
+
+
+def warn_once(message, key):
+    if key not in _warned_dirs:
+        _warned_dirs.add(key)
+        sys.stderr.write("warning: {}\n".format(message))
+
+
+def write_env_file(path, token, workspace=None):
+    """Replace the env file atomically, through the one resolution step: the
+    path is resolved (missing folders created 700 inside a folder that
+    passes the directory rule), the write folder rule is applied to the
+    RESOLVED parent (tightened to 700 when yours and not shared, refused when
+    writable otherwise), an existing resolved file must pass the file rule's
+    owner and type checks, and the new mode-600 file is created O_EXCL and
+    O_NOFOLLOW in that resolved parent, its mode set on the handle, fsynced
+    and renamed over the resolved file. Returns the messages to print."""
+    _need_secret_path(path, "write_env_file")
+    import stat as statmod
+    r = resolve_secret_path(path, "the token", allow_missing=True)
+    if r.parent_st is None:
+        _make_folders(r.to_create)
+        r = resolve_secret_path(path, "the token", allow_missing=True)
+    notes = _folder_rule(r.parent, r.parent_st, "write", workspace, "the token")
+    if r.st is not None:
+        if not statmod.S_ISREG(r.st.st_mode):
+            raise _chain_error("the token", r.real, "{} is not a regular file".format(r.real))
+        if owner_of(r.real, r.st) != _uid():
+            raise _chain_error("the token", r.real, "{} is owned by uid {}, not you".format(
+                r.real, owner_of(r.real, r.st)))
+    tmp = os.path.join(r.parent, "{}.tmp-{}".format(os.path.basename(r.real), os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o600)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            # the mode is set on the handle (the umask may have narrowed it,
+            # never widened it); nothing below reopens the temp file by path
+            os.fchmod(fh.fileno(), 0o600)
             fh.write("GITHUB_TOKEN={}\n".format(token))
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        # the rename and the cleanup work on names inside the resolved,
+        # private parent: neither follows a symlink at the target name
+        os.replace(tmp, r.real)
     except BaseException:
         try:
             os.remove(tmp)
         except FileNotFoundError:
             pass
         raise
+    return notes
 
 
 def store_token(settings, token, security=run_security):
@@ -1553,10 +2057,10 @@ def store_token(settings, token, security=run_security):
     a pipe, never into an argv or a process listing; it is then read back and
     compared."""
     if settings["store"] == "env-file":
-        write_env_file(settings["env_file"], token)
-        return
+        return write_env_file(settings["env_file"], token, settings.get("workspace"))
     keychain_write_checked(settings["account"], settings["keychain_service"], token,
                            security)
+    return []
 
 
 class KeychainWriteError(RuntimeError):
@@ -1613,16 +2117,23 @@ def keychain_write_checked(acct, svc, value, security=run_security):
         "unknown")
 
 
-def read_stored_token(settings, security=run_security):
+def read_stored_token(settings, security=run_security, messages=None):
+    """The stored personal token, or None when there is none. The env file is
+    read through the one resolution step (open_secret_file: the read folder
+    rule on its resolved parent, mode 600 on the resolved file and on the
+    open handle, as the wrappers require); an unsafe path, folder or mode
+    raises SecretDirError. Folder warnings go to `messages`."""
     if settings["store"] == "env-file":
-        try:
-            with open(settings["env_file"], encoding="utf-8") as fh:
-                for line in fh:
-                    name, sep, value = line.strip().partition("=")
-                    if sep and name.strip() in ("GITHUB_TOKEN", "GH_TOKEN"):
-                        return value.strip().strip("'\"")
-        except OSError:
+        location = _need_secret_path(settings["env_file"], "read_stored_token")
+        if resolve_secret_path(location, "the token", allow_missing=True).st is None:
             return None
+        data, _st = open_secret_file(location, "the token",
+                                     workspace=settings.get("workspace"),
+                                     messages=messages)
+        for line in data.decode("utf-8", "replace").splitlines():
+            name, sep, value = line.strip().partition("=")
+            if sep and name.strip() in ("GITHUB_TOKEN", "GH_TOKEN"):
+                return value.strip().strip("'\"")
         return None
     code, out = security(["security", "find-generic-password", "-a",
                           settings["account"], "-s", settings["keychain_service"], "-w"])
@@ -1678,11 +2189,17 @@ def wrapper_mismatch(cfg, settings):
                 "--store {}: the wrappers follow the streams file; set token.store to "
                 "{!r} there".format(configured["store"], settings["store"],
                                     settings["store"]))
-    if settings["store"] == "env-file" and \
-            os.path.abspath(settings["env_file"]) != os.path.abspath(configured["env_file"]):
-        return ("the token was written to {} but the streams file's token.env_file is {}: "
-                "the wrappers read the streams file; set token.env_file to match".format(
-                    settings["env_file"], configured["env_file"]))
+    if settings["store"] == "env-file":
+        # compared where they really are (one resolution step each)
+        def real(location):
+            try:
+                return resolve_secret_path(location, allow_missing=True).real
+            except SecretDirError:
+                return location.requested
+        if real(settings["env_file"]) != real(configured["env_file"]):
+            return ("the token was written to {} but the streams file's token.env_file is "
+                    "{}: the wrappers read the streams file; set token.env_file to "
+                    "match".format(settings["env_file"], configured["env_file"]))
     return None
 
 
@@ -1776,33 +2293,41 @@ def _inside(path, folder):
 
 
 def load_app_key(settings, security=run_security, isdir=os.path.isdir):
-    """Where the app's private key is, checked: ("file", path) for a mode-600
-    PEM file outside the workspace and any synced folder, or ("pem", bytes)
-    from the keychain item (base64 of the PEM, see `token app-key`)."""
+    """The app's private key, checked, as ("pem", bytes): from a PEM file read
+    through the one resolution step (open_secret_file: the read folder rule
+    on the RESOLVED parent, mode 600 on the resolved file and on the open
+    handle; openssl gets the bytes, never the path), whose resolved location
+    is outside the workspace and any synced folder; or from the keychain
+    item (base64 of the PEM, see `token app-key`)."""
     path = settings.get("private_key_file")
     if path:
-        if not os.path.isfile(path):
+        _need_secret_path(path, "load_app_key")
+        what = "the app's private key"
+        try:
+            resolved = resolve_secret_path(path, what, allow_missing=True)
+        except SecretDirError as exc:
+            raise AuthError(str(exc))
+        if resolved.st is None:
             raise AuthError("the app's private key file {} does not exist".format(path))
-        mode = os.stat(path).st_mode & 0o777
-        if mode & 0o077:
-            raise AuthError("the app's private key file {} is mode {:o}; it must be "
-                            "600 (chmod 600 it)".format(path, mode))
-        if settings.get("workspace") and _inside(path, settings["workspace"]):
+        real = resolved.real
+        if settings.get("workspace") and _inside(real, settings["workspace"]):
             raise AuthError("the app's private key file {} is inside the workspace; "
-                            "keep it outside (e.g. ~/.config/activity-overview/)".format(path))
-        reasons = synced_folder_reasons(os.path.dirname(path), isdir=isdir)
+                            "keep it outside (e.g. ~/.config/activity-overview/)".format(real))
+        reasons = synced_folder_reasons(os.path.dirname(real), isdir=isdir)
         if reasons:
             raise AuthError("the app's private key file {} looks synced ({}); keep it "
-                            "on a local, non-synced disk".format(path, "; ".join(reasons)))
+                            "on a local, non-synced disk".format(real, "; ".join(reasons)))
+        messages = []
         try:
-            with open(path, "rb") as fh:
-                head = fh.read(64)
-        except OSError as exc:
-            raise AuthError("the app's private key file {} cannot be read: {}".format(
-                path, exc.strerror or exc))
-        if b"PRIVATE KEY" not in head:
+            pem, _st = open_secret_file(path, what, workspace=settings.get("workspace"),
+                                        messages=messages)
+        except SecretDirError as exc:
+            raise AuthError(str(exc))
+        for m in messages:
+            warn_once(m, ("key", real, m))
+        if b"PRIVATE KEY" not in pem[:64]:
             raise AuthError("{} is not a PEM private key".format(path))
-        return ("file", path)
+        return ("pem", pem)
     svc = settings.get("private_key_keychain_service")
     if not svc:
         raise AuthError("no app private key configured (token.private_key_file or "
@@ -2038,12 +2563,39 @@ def app_key_import(settings, path, security=run_security):
         sys.stderr.write("schedule.py: error: set token.private_key_keychain_service in "
                          "the streams file first\n")
         return EXIT_USAGE
+    # the command line's path, unresolved: relative to the working directory,
+    # nothing normalised; the resolver alone decides where it really is
+    path = SecretPath(path, os.getcwd())
     try:
-        with open(os.path.expanduser(path), "rb") as fh:
-            pem = fh.read()
-    except OSError as exc:
-        sys.stderr.write("token app-key: cannot read {}: {}\n".format(path, exc.strerror))
+        missing = resolve_secret_path(path, "the app's private key",
+                                      allow_missing=True).st is None
+    except SecretDirError as exc:
+        sys.stderr.write("token app-key: {}. Nothing was imported.\n".format(exc))
         return EXIT_FAILED
+    if missing:
+        sys.stderr.write("token app-key: {} does not exist\n".format(path))
+        return EXIT_FAILED
+    # the bytes that become the stored key are read through the one
+    # resolution step: the import folder rule on the RESOLVED parent (refused
+    # when writable by others, as no later chmod makes such bytes
+    # trustworthy; made private when only readable, if it is yours and not
+    # shared), the file rule on the resolved file (never writable by others;
+    # readable by others only warned about, this being a one-off source), the
+    # open handle checked. An unsafe source imports nothing.
+    messages = []
+    try:
+        pem, _st = open_secret_file(path, "the app's private key", folder="import",
+                                    readable="warn", workspace=settings.get("workspace"),
+                                    messages=messages)
+    except SecretDirError as exc:
+        sys.stderr.write("token app-key: {}. Nothing was imported. Fix: move the key file "
+                         "into a private folder of your own (e.g. "
+                         "~/.config/activity-overview, mode 700), `chmod 600` it, and "
+                         "import it from there (docs/SCHEDULING.md 7.1 step 2)\n".format(exc))
+        return EXIT_FAILED
+    for m in messages:
+        sys.stderr.write("token app-key: {}{}\n".format(
+            "" if m.startswith("tightened") else "warning: ", m))
     if b"PRIVATE KEY" not in pem:
         sys.stderr.write("token app-key: {} is not a PEM private key\n".format(path))
         return EXIT_FAILED
@@ -2077,7 +2629,20 @@ def cmd_token(cfg, args, http_get=None, prompt=None, open_browser=None,
         # the wrappers' one source for where the token is: the same settings
         # `token renew` writes to (never the token itself)
         where = token_settings(cfg)
-        out("{}\n".format(where[WHERE_FIELDS[args.field]]))
+        value = where[WHERE_FIELDS[args.field]]
+        if args.field == "env-file" and where["store"] == "env-file":
+            # the wrappers source the file right after this: the one resolution
+            # step, the folder rule on the resolved parent, the file rule; the
+            # real path (no symlink left) is what they get
+            messages = []
+            try:
+                value = env_file_for_wrapper(value, messages)
+            except SecretDirError as exc:
+                sys.stderr.write("schedule.py: error: {}\n".format(exc))
+                return EXIT_FAILED
+            for m in messages:
+                sys.stderr.write("warning: {}\n".format(m))
+        out("{}\n".format(value))
         return EXIT_OK
     if args.token_cmd in ("app-check", "app-key") or (
             settings["store"] == "app" and args.token_cmd == "status"):
@@ -2102,7 +2667,14 @@ def cmd_token(cfg, args, http_get=None, prompt=None, open_browser=None,
                          "token.store to match (docs/SCHEDULING.md 7.2)\n")
         return EXIT_USAGE
     if args.token_cmd == "status":
-        token = read_stored_token(settings, security)
+        messages = []
+        try:
+            token = read_stored_token(settings, security, messages)
+        except SecretDirError as exc:
+            out("token: REFUSED: {}\n".format(exc))
+            return EXIT_FAILED
+        for m in messages:
+            out("WARNING: {}\n".format(m))
         if not token:
             out("no stored token ({})\n".format(
                 settings["env_file"] if settings["store"] == "env-file"
@@ -2153,18 +2725,21 @@ def cmd_token(cfg, args, http_get=None, prompt=None, open_browser=None,
         sys.stderr.write("token renew: warning: it lives {} days; organisations "
                          "with an 8-day limit will refuse it\n".format(info["days_left"]))
     try:
-        store_token(settings, token, security)
+        notes = store_token(settings, token, security)
     except KeychainWriteError as exc:
         # say what the item holds now, never more than was checked
         sys.stderr.write("token renew: storing failed: {}\n".format(
             redact(str(exc), [token])))
         return EXIT_FAILED
-    except (OSError, RuntimeError, ConfigError) as exc:
+    except (OSError, RuntimeError, ConfigError, SecretDirError) as exc:
         # the env file is replaced by one rename at the very end, and a
-        # ConfigError stops before any write: the old token is untouched
+        # ConfigError / SecretDirError stops before any write: the old token
+        # is untouched
         sys.stderr.write("token renew: storing failed: {}; the old token stays in "
                          "place\n".format(redact(str(exc), [token])))
         return EXIT_FAILED
+    for note in notes or []:
+        sys.stderr.write("token renew: {}\n".format(note))
     sys.stderr.write("token renew: stored in {}\n".format(
         settings["env_file"] if settings["store"] == "env-file"
         else "the keychain item " + settings["keychain_service"]))
@@ -2704,6 +3279,13 @@ def main(argv=None, **seams):
     except ConfigError as exc:
         sys.stderr.write("schedule.py: error: {}\n".format(exc))
         return EXIT_USAGE
+    except (SecretDirError, AuthError, KeychainWriteError, OSError) as exc:
+        # a secret path, the app key or the keychain: the plain reason, never
+        # a traceback (each command handles the cases it expects first)
+        sys.stderr.write("schedule.py: error: {}\n".format(
+            exc if not isinstance(exc, OSError) or not exc.strerror else
+            "{}{}".format(exc.strerror, ": " + exc.filename if exc.filename else "")))
+        return EXIT_FAILED
     sys.stdout.write(json.dumps(out, indent=2, sort_keys=True) + "\n")
     for w in out.get("warnings") or []:
         sys.stderr.write("latest: WARNING: {}\n".format(w))
