@@ -3635,6 +3635,160 @@ class TestOneWorkspace(SecretFolderCase):
         self.assertTrue(os.path.isfile(os.path.join(real, "demo", "stores", "2026-11.db")))
 
 
+class TestResolverAgreesWithTheKernel(SecretFolderCase):
+    """Differential: for a table of path shapes in a real temporary tree,
+    the resolver's outcome is compared with the kernel's (os.stat for a
+    read, os.open with O_CREAT for a write). The resolver may refuse MORE
+    (policy), but must never accept a path the kernel rejects, nor land on
+    a different file (device and inode)."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.tmp
+        self.f = os.path.join(t, "f")                       # a regular file
+        self.d = self.folder("d", 0o700)
+        os.makedirs(os.path.join(self.d, "sub"))
+        for p in (self.f, os.path.join(self.d, "f2")):
+            with open(p, "w") as fh:
+                fh.write("GITHUB_TOKEN=x\n")
+            os.chmod(p, 0o600)
+        self.folder("a", 0o700)
+        os.symlink(os.path.join(self.d, "sub"), os.path.join(t, "a", "hop"))
+        os.symlink(self.f, os.path.join(t, "link_f"))
+        os.symlink(self.d, os.path.join(t, "link_d"))
+        os.symlink(os.path.join(t, "nope"), os.path.join(t, "dangling"))
+        os.symlink("loop2", os.path.join(t, "loop1"))
+        os.symlink("loop1", os.path.join(t, "loop2"))
+
+    # the shapes: (label, path); paths are absolute in the real tree
+    def read_shapes(self):
+        t = self.tmp
+        return [
+            ("trailing /", self.f + "/"),
+            ("trailing /.", self.f + "/."),
+            ("trailing /..", self.f + "/.."),
+            ("// in the middle", self.d + "//f2"),
+            ("/./ in the middle", self.d + "/./f2"),
+            (".. at the root", "/.." + self.f),
+            (".. through a symlink", os.path.join(t, "a", "hop", "..", "f2")),
+            ("symlink to a file then /", os.path.join(t, "link_f") + "/"),
+            ("symlink to a file", os.path.join(t, "link_f")),
+            ("symlink to a dir then a name", os.path.join(t, "link_d", "f2")),
+            ("a file used as a directory", os.path.join(self.f, "x")),
+            ("a directory with a trailing /", self.d + "/"),
+            ("empty string", ""),
+            ("only /", "/"),
+            ("a dangling symlink", os.path.join(t, "dangling")),
+            ("a symlink loop", os.path.join(t, "loop1")),
+            ("a missing name", os.path.join(self.d, "missing")),
+        ]
+
+    @staticmethod
+    def kernel_stat(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino)
+
+    @staticmethod
+    def resolver_lands(path, allow_missing=False):
+        """(dev, ino) where the resolver lands, "missing" for a resolved
+        would-be file, or None when it refuses."""
+        try:
+            r = schedule.resolve_secret_path(schedule.SecretPath(path),
+                                             allow_missing=allow_missing)
+        except (schedule.SecretDirError, TypeError):
+            return None
+        if r.st is None:
+            return ("missing", r.real)
+        st = os.stat(r.real)
+        return (st.st_dev, st.st_ino)
+
+    def test_reads_never_accept_what_the_kernel_rejects(self):
+        results = []
+        for label, path in self.read_shapes():
+            kernel = self.kernel_stat(path)
+            ours = self.resolver_lands(path)
+            results.append((label, kernel is not None, ours is not None))
+            with self.subTest(shape=label, path=path):
+                if ours is not None:
+                    self.assertIsNotNone(kernel, "the resolver accepted what the kernel "
+                                                 "rejects")
+                    self.assertEqual(ours, kernel, "the resolver landed on another file")
+        # the shapes the finding named are refused, as the kernel refuses them
+        refused = {label for label, _k, ok in results if not ok}
+        for label in ("trailing /", "trailing /.", "trailing /..",
+                      "symlink to a file then /", "a file used as a directory"):
+            self.assertIn(label, refused)
+        accepted = {label for label, _k, ok in results if ok}
+        for label in ("// in the middle", "/./ in the middle", ".. at the root",
+                      ".. through a symlink", "symlink to a file",
+                      "symlink to a dir then a name"):
+            self.assertIn(label, accepted)
+
+    def test_writes_never_create_where_the_kernel_would_not(self):
+        t = self.tmp
+        shapes = [
+            ("a new file", os.path.join(self.d, "new")),
+            ("a new file with a trailing /", os.path.join(self.d, "new") + "/"),
+            ("a new file with a trailing /.", os.path.join(self.d, "new") + "/."),
+            ("a new file under a file", os.path.join(self.f, "new")),
+            ("a new file through .. and a symlink", os.path.join(t, "a", "hop", "..",
+                                                                 "new2")),
+            ("a dangling symlink", os.path.join(t, "dangling")),
+            ("an existing file with a trailing /", self.f + "/"),
+        ]
+        for label, path in shapes:
+            with self.subTest(shape=label, path=path):
+                ours = self.resolver_lands(path, allow_missing=True)
+                created = None
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_CREAT, 0o600)
+                except OSError:
+                    kernel_ok = False
+                else:
+                    kernel_ok = True
+                    st = os.fstat(fd)
+                    created = (st.st_dev, st.st_ino)
+                    os.close(fd)
+                if ours is None:
+                    continue                                  # refusing more is allowed
+                self.assertTrue(kernel_ok, "the resolver accepted a write the kernel "
+                                           "refuses")
+                if ours[0] == "missing":
+                    real_st = os.stat(ours[1])               # the kernel created it there
+                    self.assertEqual((real_st.st_dev, real_st.st_ino), created)
+                else:
+                    self.assertEqual(ours, created)
+        # the shapes the finding named are refused for writing too
+        for path in (os.path.join(self.d, "new3") + "/", self.f + "/",
+                     os.path.join(self.d, "new3") + "/."):
+            self.assertIsNone(self.resolver_lands(path, allow_missing=True), path)
+
+    def test_renewal_and_reads_refuse_a_file_path_with_a_trailing_slash(self):
+        safe = self.folder("safe", 0o700)
+        target = os.path.join(safe, "token.env")
+        schedule.write_env_file(schedule.SecretPath(target), OLD_TOKEN)
+        for suffix in ("/", "/."):
+            with self.subTest(suffix=suffix):
+                path = streams_file(self.tmp, token={"store": "env-file",
+                                                     "env_file": target + suffix})
+                code, out, err = self.run_cli(["token", "renew", "--streams", path,
+                                               "--no-browser"],
+                                              http_get=FakeAPI(), prompt=lambda t: NEW_TOKEN)
+                self.assertEqual(code, 1)
+                self.assertIn("is not a directory", err)
+                code, out, _err = self.run_cli(["token", "status", "--streams", path],
+                                               http_get=FakeAPI())
+                self.assertEqual(code, 1)
+                code, out, _err = self.run_cli(["token", "where", "--streams", path,
+                                                "--field", "env-file"])
+                self.assertEqual((code, out), (1, ""))
+        with open(target) as fh:
+            self.assertEqual(fh.read(), "GITHUB_TOKEN={}\n".format(OLD_TOKEN))
+
+
 class TestOwnersStreams(unittest.TestCase):
     """examples/streams.json is the owner's stream list; the group streams'
     manifests ship in examples/manifests/ and load as gather loads them."""

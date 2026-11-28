@@ -346,6 +346,14 @@ Further rules:
   Every secret operation refuses a plain string, which a test checks. So
   `a/hop/../token.env` with `a/hop` → `b/child` is `b/token.env` for every command:
   renewal, status, the wrappers, app-check, the import and the runs.
+- **The resolver agrees with the kernel.** It may refuse more (the policy), but never
+  accepts a path the kernel would reject, and never lands on a different file. A name
+  followed by anything, even a trailing `/` or `/.`, must be a directory. So
+  `…/token.env/` is refused, as the kernel refuses it (ENOTDIR), for reads and writes
+  alike. A differential test compares the resolver with `os.stat` and `os.open` on a table
+  of path shapes in a real tree: trailing `/` and `/.`, `//` and `/./` in the middle, `..`
+  at the root and through a symlink, a symlink to a file followed by `/`, a file used as a
+  directory, the empty path, `/` alone, a dangling symlink and a symlink loop.
 - **Lookup errors are refusals.** A folder on the path that you cannot search, a component
   that is not a directory, a name too long, or a symlink loop gives a refusal naming the
   component and the fix (e.g. `… cannot be looked up: Permission denied. Fix: make every

@@ -1759,12 +1759,22 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
         # the resolved file, judged by the stricter parent-folder rule
         # (_folder_rule) instead of the directory rule below. A symlink there
         # is still a substitution point and is checked as one.
-        last_of_file = final == "file" and not [p for p in pending if p not in ("", ".")]
+        # Anything left after this name, even an empty or `.` component (a
+        # trailing `/` or `/.`), means the kernel requires a DIRECTORY here
+        # (ENOTDIR otherwise); only a name with nothing after it is a file.
+        continues = bool(pending)
+        last_of_file = final == "file" and not continues
         try:
             st = _lstat(what, typed, nxt)
         except FileNotFoundError:
             if not allow_missing:
                 raise _chain_error(what, typed, "{} does not exist".format(nxt))
+            if final == "file":
+                names = [name] + pending
+                last_real = max(i for i, p in enumerate(names) if p not in ("", "."))
+                if last_real < len(names) - 1:
+                    raise _chain_error(what, typed, "a file's path cannot end with `/` "
+                                       "or `/.` (the kernel would require a directory)")
             # a write creates what is missing inside `cur`: nobody else may be
             # able to swap the new entry there (sticky: the new entry is ours)
             if dmode & 0o022 and not dmode & statmod.S_ISVTX and not last_of_file:
@@ -1809,9 +1819,9 @@ def resolve_secret_path(path, what="the token", allow_missing=False, final="file
             else:
                 pending = target.split(os.sep) + pending  # from the link's folder
             continue
-        if pending and [p for p in pending if p not in ("", ".")] \
-                and not statmod.S_ISDIR(st.st_mode):
-            raise _chain_error(what, typed, "{} is not a directory".format(nxt))
+        if continues and not statmod.S_ISDIR(st.st_mode):
+            raise _chain_error(what, typed, "{} is not a directory, but the path continues "
+                               "after it (a trailing `/` or `/.` included)".format(nxt))
         if statmod.S_ISDIR(st.st_mode) and not _owner_ok(nxt, st, uid):
             raise _chain_error(
                 what, typed,
