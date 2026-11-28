@@ -2329,26 +2329,63 @@ def _delink(text):
     return _LINK_RE.sub(lambda m: m.group(2), text)
 
 
+_EMPHASIS_RE = re.compile(r"\*\*|__")
+
+
+def _normalise_claim_text(text):
+    """THE pre-processing applied before every call to the shared resolver or
+    parser (`_refs`, `_claims`): emphasis marks are layout, not words, so
+    "#30 **depended on:**" reads "#30   depended on:" (offsets kept, so spans
+    still index the text given). Headings and the colon-to-list carry are
+    scope (`_claim_scope`), applied on this normalised text."""
+    return _EMPHASIS_RE.sub(lambda m: " " * len(m.group(0)), text or "")
+
+
+def _refs(text, repo=None):
+    """link.item_refs on the normalised text: the ONLY source of item
+    references in this module."""
+    return link.item_refs(_normalise_claim_text(text), repo)
+
+
+def _claims(text, repo=None, default_subject=None):
+    """link.parse_relation_claims on the normalised text: the ONLY source of
+    relation claims in this module."""
+    return link.parse_relation_claims(_normalise_claim_text(text), repo, default_subject)
+
+
+def _item_key(repo, number):
+    """An item as (repository key, number): never a number alone."""
+    return (slug_key(repo or ""), number)
+
+
 def _delink_items(text, repo):
-    """`_delink`, but a link to an issue / PR (link.item_refs; not a comment or
-    commit link) keeps the item it names after its text: "[the bump](.../pull/12)"
-    reads "the bump (#12)", so a sentence naming an item by a link with other
-    text still names it."""
-    out, pos = [], 0
-    for r in link.item_refs(text, repo):
-        if r["form"] != "markdown" or r["evidence"] or r["number"] is None:
-            continue
-        a, _b = r["span"]
-        m = _LINK_RE.match(text, a)
-        if not m or a < pos:
-            continue
-        ref = "{}#{}".format(r["slug"], r["number"]) if r["slug"] else "#{}".format(r["number"])
+    """`_delink` for claim reading: a Markdown link to an issue / PR becomes
+    the one item its destination names (`#N` in `repo`, else
+    `owner/repo#N`), whatever its label says; any other link keeps its label
+    with every reference in it blanked, so a label never adds an item. A bare
+    item URL becomes its item too (the URL itself is otherwise blanked by
+    `_strip`)."""
+    def canon(r):
+        return "{}#{}".format(r["slug"], r["number"]) if r["slug"] else "#{}".format(r["number"])
+    for r in reversed(_refs(text, repo)):
+        if r["form"] == "url" and not r["evidence"] and r["number"] is not None:
+            text = text[:r["span"][0]] + canon(r) + text[r["span"][1]:]
+    at = {}
+    for r in _refs(text, repo):
+        if r["form"] == "markdown":
+            at[r["span"][0]] = r
+
+    def sub(m):
+        r = at.get(m.start()) or at.get(m.start() + 1)
+        if r and not r["evidence"] and r["number"] is not None:
+            return "{}#{}".format(r["slug"], r["number"]) if r["slug"] else "#{}".format(
+                r["number"])
         label = m.group(2)
-        out.append(text[pos:a])
-        out.append(label if ref in label else "{} ({})".format(label, ref))
-        pos = m.end()
-    out.append(text[pos:])
-    return _delink("".join(out))
+        for x in reversed(_refs(label)):
+            label = label[:x["span"][0]] + " " * (x["span"][1] - x["span"][0]) + \
+                label[x["span"][1]:]
+        return label
+    return _LINK_RE.sub(sub, text)
 
 
 def _urls_in(obj, out):
@@ -2836,16 +2873,27 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
                 item_text[(slug_key(_slug(v)), x["number"])] = "{}\n{}".format(
                     x.get("title") or "", x.get("body") or "")
 
-    def linked_text(par, repo=None):
-        """The titles and descriptions of the view's items a paragraph names
-        (link.item_refs: links, comment links to them, owner/repo#N, and a
-        bare `#N` in the paragraph's repository, or the only one)."""
+    def linked_items(par, repo=None):
+        """The view's items a paragraph names (links, comment links to them,
+        owner/repo#N, and a bare `#N` in the paragraph's repository, or the
+        only one), as (repository key, number)."""
         own = repo or (slugs[0] if not multi else None)
-        out = []
-        for r in link.item_refs(par, own):
-            if r["number"] is not None and r["repo"]:
-                out.append(item_text.get((slug_key(r["repo"]), r["number"]), ""))
-        return "\n".join(out)
+        return [_item_key(r["repo"], r["number"]) for r in _refs(par, own)
+                if r["number"] is not None and r["repo"]]
+
+    def linked_text(par, repo=None):
+        """The titles and descriptions of the items a paragraph names."""
+        return "\n".join(item_text.get(k, "") for k in linked_items(par, repo))
+
+    def cited_refs(par, repo=None):
+        """The items the paragraph's named items themselves refer to, each
+        resolved in that item's own repository."""
+        out = set()
+        for k in linked_items(par, repo):
+            own = next((x for x in slugs if slug_key(x) == k[0]), None)
+            out |= {_item_key(r["repo"], r["number"]) for r in _refs(item_text.get(k, ""), own)
+                    if r["number"] is not None and r["repo"]}
+        return out
 
     def resolve(repo, what, **row):
         """The repositories a claim is checked against: the paragraph's own,
@@ -2939,6 +2987,7 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
         par_c = _strip(_delink(par), code=False)
         toks = areas_named(_delink(par), None)
         cited_text = linked_text(par, repo)
+        cited_items = cited_refs(par, repo)
         par_mods = {}
         for tok in toks:
             if tok not in named_mods:
@@ -2995,9 +3044,8 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
         # owner/repo#N's own repository, else (#N) the paragraph's. An item of
         # a repository outside the views is not checked here (its link is
         # checked as a URL); a link to a comment, review or commit is evidence
-        refs = [r for r in link.item_refs(par, repo) if not r["evidence"]
-                and r["number"] is not None]
-        linked_nums = []
+        refs = [r for r in _refs(par, repo) if not r["evidence"] and r["number"] is not None]
+        linked_keys = set()       # (repository key, number): never a number alone
         for r in refs:
             if r["form"] == "local":
                 continue
@@ -3005,7 +3053,7 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
             if sl is None:
                 continue
             n = r["number"]
-            linked_nums.append(n)
+            linked_keys.add(_item_key(sl, n))
             if n not in items.get(sl, set()):
                 row = tag({"number": n}, sl) if multi else n
                 if row not in bad_items:
@@ -3014,10 +3062,8 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
             if r["form"] != "local":
                 continue
             n = r["number"]
-            if n in linked_nums:
-                continue
-            if re.search(r"#{}\b|/(?:pull|issues)/{}\b".format(n, n), cited_text):
-                continue           # an item a linked item itself refers to
+            if repo is not None and _item_key(repo, n) in linked_keys | cited_items:
+                continue           # named here, or an item a named item refers to
             known = resolve(repo, lambda sl, n=n: n in items[sl], number=n)
             if not known:
                 row = tag({"number": n}, repo) if multi else n
@@ -3156,7 +3202,7 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
                 for i, snt in enumerate(sents):
                     # a sentence about a particular PR or module (it names an
                     # item or a module path) that says it landed
-                    about = any(r["number"] is not None for r in link.item_refs(snt)) or \
+                    about = any(r["number"] is not None for r in _refs(snt)) or \
                         _AVM_PATH_RE.search(snt)
                     if about and _LANDED_WORD_RE.search(snt) and not any(
                             _RELEASE_STATUS_RE.search(x) for x in sents[i:i + 2]):
@@ -3207,7 +3253,7 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
                        if m.group(0).replace(".", "", 1).isdigit() else " " * len(m.group(0)),
                        num_prose)
     # an item reference (#N, owner/repo#N) is not a count
-    for r in link.item_refs(num_prose):
+    for r in _refs(num_prose):
         if r["form"] in ("local", "short"):
             a_, b_ = r["span"]
             num_prose = num_prose[:a_] + " " * (b_ - a_) + num_prose[b_:]
@@ -3226,7 +3272,7 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
         cited_par = linked_text(no_quotes[a:b])
         toks_ = set(re.findall(r"\d[\d,]*(?:\.\d+)?", cited_par))
         toks_ = {x.replace(",", "") for x in toks_}
-        n_items = len({(r["repo"], r["number"]) for r in link.item_refs(no_quotes[a:b])
+        n_items = len({(r["repo"], r["number"]) for r in _refs(no_quotes[a:b])
                        if r.get("url") and r["number"] is not None})
         if n_items:
             toks_.add(str(n_items))
@@ -3476,7 +3522,6 @@ def _root_item(view, train_id):
     return {"slug": _slug(view), "number": n} if n is not None else None
 
 
-_EMPHASIS_RE = re.compile(r"\*\*|__")
 _LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
 
 
@@ -3486,8 +3531,11 @@ def _claim_scope(views, text, subject_story=None):
     subject)] — a paragraph's repository (its links or the nearest
     repository heading; the only one for one view), its default subject (the
     root item of the story block it sits in, else a post's own story
-    `subject_story`). Comments (but story markers), fences and quoted text
-    are blanked in `paragraph`; `the paragraph as written` keeps the quotes."""
+    `subject_story`), None for a paragraph of several views that names no
+    one repository. Comments (but story markers), fences, quoted blocks and
+    quoted text are blanked in `paragraph`, which is normalised
+    (`_normalise_claim_text`); a line ending in a colon carries the list
+    right below it; `the paragraph as written` keeps the quotes."""
     slugs = [_slug(v) for v in views]
     low = {x.lower(): x for x in slugs}
     by_slug = {_slug(v): v for v in views}
@@ -3495,7 +3543,9 @@ def _claim_scope(views, text, subject_story=None):
     t = _COMMENT_RE.sub(lambda m: m.group(0) if m.group(0).lstrip("<!- ").startswith(
         ("story:", "/story")) else blank(m), text)
     t = _FENCE_RE.sub(blank, t)
+    t = re.sub(r"^\s*>.*$", blank, t, flags=re.M)   # a quoted block: someone else's words
     quoted = link._QUOTE_RE.sub(blank, t)        # the record's words are not our claims
+    quoted = _normalise_claim_text(quoted)       # before any scope decision (Rule 3)
     blocks = [(m.start(), m.end(), m.group(1)) for m in _STORY_BLOCK_RE.finditer(t)]
 
     def default_subject(par_pos, repo):
@@ -3534,22 +3584,25 @@ def _claim_scope(views, text, subject_story=None):
                 continue
             merged.append([par, repo, at, par.rstrip().endswith(":")])
         for par, repo, par_pos, _colon in merged:
+            # a paragraph with no repository (several views, no heading, links
+            # to several) is kept: its fully qualified references are
+            # checkable; only an unqualified one needs a repository (Rule 4)
             repo = repo if repo is not None else (slugs[0] if len(slugs) == 1 else None)
-            if repo is None:
-                continue
             orig_par = t[par_pos:par_pos + len(par)] if par_pos >= 0 else par
-            # emphasis marks are layout, not words: "#30 **depended on** #13"
-            # is read as "#30 depended on #13" (offsets kept)
-            par = _EMPHASIS_RE.sub(lambda m: " " * len(m.group(0)), par)
             out.append((sid, par, orig_par, repo, default_subject(par_pos, repo)))
     return out
 
 
 def _claim_item(ref, repo, slugs):
-    """A parser reference as {"repo", "number"} in the views' spelling."""
+    """A parser reference as {"repo", "number"} in the views' spelling; None
+    for an unqualified reference with no repository to resolve it in."""
+    if not ref:
+        return None
     low = {x.lower(): x for x in slugs}
     sl = ref.get("slug") or repo
-    return {"repo": low.get((sl or "").lower(), sl), "number": ref["number"]}
+    if not sl:
+        return None
+    return {"repo": low.get(sl.lower(), sl), "number": ref["number"]}
 
 
 def relation_claims(views, text, as_of=None, subject_story=None):
@@ -3587,26 +3640,37 @@ def relation_claims(views, text, as_of=None, subject_story=None):
                 story_of.setdefault((_slug(v), n), set()).add(t["id"])
     bad, denied = [], []
 
-    def quoted_says(orig, kind, tgt, repo):
+    def quoted_says(orig, kind, subj, obj, repo):
+        """A quote in the sentence that the shared parser reads as the same
+        relation between the same two resolved items (repository and
+        number); a quote naming no subject speaks for the sentence's subject."""
         for qm in link._QUOTE_RE.finditer(orig):
-            for c in link.parse_relation_claims(qm.group(1) or qm.group(2), repo):
-                if c["query_kind"] == kind and not c["negated"] and any(
-                        x["number"] == tgt["number"] for x in c["targets"]):
+            dq = {"slug": subj["repo"], "number": subj["number"]}
+            for c in _claims(qm.group(1) or qm.group(2), repo, dq):
+                if c["query_kind"] != kind or c["negated"]:
+                    continue
+                if _claim_item(c["subject"], repo, slugs) != subj:
+                    continue
+                if any(_claim_item(x, repo, slugs) == obj for x in c["targets"]):
                     return True
         return False
 
     for _sid, par, orig_par, repo, dflt in _claim_scope(views, text, subject_story):
         day = as_of or _period(by_slug.get(repo) or views[0])[1]
-        for c in link.parse_relation_claims(par, repo, dflt):
+        for c in _claims(par, repo, dflt):
             if c["relation"] in ("mentions", "mentioned_by") or not c["subject"]:
                 continue
             kind = c["query_kind"]
             subj = _claim_item(c["subject"], repo, slugs)
+            if subj is None:
+                continue        # an unqualified subject with no repository
             present = c["tense"] == "present" and kind in _PRESENT_KINDS
             snt = " ".join(par[c["span"][0]:c["span"][1]].split())[:200]
             orig = orig_par[c["span"][0]:c["span"][1]]
             for tgt in c["targets"]:
                 obj = _claim_item(tgt, repo, slugs)
+                if obj is None:
+                    continue    # an unqualified target with no repository
                 # a denial is judged like the claim it denies: "no longer waits
                 # on" against the relation in force on the day; "never depended
                 # on" or "is not a follow-up to" against the record as stated
@@ -3624,7 +3688,7 @@ def relation_claims(views, text, as_of=None, subject_story=None):
                     story_of.get((obj["repo"], obj["number"]), set())
                 if same and res["reason"] == "no_evidence":
                     if subj["repo"] not in inner_layer:
-                        if quoted_says(orig, kind, tgt, repo):
+                        if quoted_says(orig, kind, subj, obj, repo):
                             continue
                         bad.append(dict(row, reason="no_evidence",
                                         problem="inside one story without a quote"))
@@ -3712,57 +3776,53 @@ def state_claims(views, text, as_of=None, subject_story=None):
                             if proj is None else proj.release(sl, mod, r["version"])
     known_areas = sorted({k[1] for k in rel}, key=len, reverse=True)
 
-    blank = lambda m: re.sub(r"[^\n]", " ", m.group(0))   # noqa: E731
-    t = _COMMENT_RE.sub(blank, text)
-    t = _FENCE_RE.sub(blank, t)
-    t = link._QUOTE_RE.sub(blank, t)
-    t = re.sub(r"^\s*>.*$", blank, t, flags=re.M)
+    prs_by_key = {_item_key(sl, n): (sl, n) for sl, n in prs}
     review, pstate, pub = {}, {}, {}
-    for sid, chunk in _section_chunks(t):
-        for par, repo in _scoped_paragraphs(chunk, slugs):
-            if _is_heading(par):
-                continue
-            repo = repo if repo is not None else (slugs[0] if len(slugs) == 1 else None)
+    scope = _claim_scope(views, text, subject_story)
+    for sid, par, _orig, repo, _dflt in scope:
+        plain = _strip(_delink_items(par, repo), code=False)
+        for snt in _sentences(plain):
+            snt_c = _CODE_SPAN_RE.sub(lambda m: m.group(0).strip("`"), snt)
+            # the PRs the sentence names, each (repository, number): a
+            # qualified reference needs no paragraph repository (Rule 4)
+            keys = sorted({prs_by_key[k] for k in (
+                _item_key(r["repo"], r["number"]) for r in _refs(snt_c, repo)
+                if not r["evidence"] and r["repo"] and r["number"] is not None)
+                if k in prs_by_key})
+            # a conditional, or a count of many PRs ("10 were closed without
+            # merging and one, #N, is open"), states nothing about one PR
+            cond = bool(_CONDITIONAL_RE.search(snt_c) or _COUNT_SUBJECT_RE.search(snt_c))
+            if len(keys) == 1 and not cond:
+                key = keys[0]
+                for name, states in _review_claim(snt_c):
+                    review.setdefault(key, []).append((sid, name, states, snt))
+                for name, rx in _PR_STATE_CLAIMS:
+                    if rx.search(snt_c):
+                        pstate.setdefault(key, []).append((sid, name, {name}, snt))
+                        break
             if repo is None:
-                continue
-            plain = _strip(_delink_items(par, repo), code=False)
-            for snt in _sentences(plain):
-                snt_c = _CODE_SPAN_RE.sub(lambda m: m.group(0).strip("`"), snt)
-                nums = sorted({r["number"] for r in link.item_refs(snt_c, repo)
-                               if not r["evidence"] and (repo, r["number"]) in prs
-                               and slug_key(r["repo"] or "") == slug_key(repo)})
-                # a conditional, or a count of many PRs ("10 were closed without
-                # merging and one, #N, is open"), states nothing about one PR
-                cond = bool(_CONDITIONAL_RE.search(snt_c) or _COUNT_SUBJECT_RE.search(snt_c))
-                if len(nums) == 1 and not cond:
-                    key = (repo, nums[0])
-                    for name, states in _review_claim(snt_c):
-                        review.setdefault(key, []).append((sid, name, states, snt))
-                    for name, rx in _PR_STATE_CLAIMS:
-                        if rx.search(snt_c):
-                            pstate.setdefault(key, []).append((sid, name, {name}, snt))
-                            break
-                vers = []
-                for vm in _VERSION_RE.finditer(snt_c):
-                    toks = [a for a in known_areas if a in snt_c]
-                    mod = _attached_module(snt_c, vm.start(), toks) if toks else None
-                    if mod is None and len({x for x in toks if not any(
-                            y != x and y.startswith(x + "/") for y in toks)}) == 1:
-                        # "the module ... was released as 0.13.0": the one module
-                        # the sentence names, when that module has the version
-                        only = max(toks, key=len)
-                        if (repo, only, version_key(vm.group(1))) in rel:
-                            mod = only
-                    if mod:
-                        vers.append((mod, version_key(vm.group(1))))
-                vers = sorted(set(vers))
-                if len(vers) == 1 and not cond and (repo,) + vers[0] in rel:
-                    for name, rx in _PUB_CLAIMS:
-                        if rx.search(snt_c):
-                            pub.setdefault((repo,) + vers[0], []).append(
-                                (sid, name, {"published"} if name == "published" else
-                                 {"declared_not_published"}, snt))
-                            break
+                continue        # a module version needs the paragraph's repository
+            vers = []
+            for vm in _VERSION_RE.finditer(snt_c):
+                toks = [a for a in known_areas if a in snt_c]
+                mod = _attached_module(snt_c, vm.start(), toks) if toks else None
+                if mod is None and len({x for x in toks if not any(
+                        y != x and y.startswith(x + "/") for y in toks)}) == 1:
+                    # "the module ... was released as 0.13.0": the one module
+                    # the sentence names, when that module has the version
+                    only = max(toks, key=len)
+                    if (repo, only, version_key(vm.group(1))) in rel:
+                        mod = only
+                if mod:
+                    vers.append((mod, version_key(vm.group(1))))
+            vers = sorted(set(vers))
+            if len(vers) == 1 and not cond and (repo,) + vers[0] in rel:
+                for name, rx in _PUB_CLAIMS:
+                    if rx.search(snt_c):
+                        pub.setdefault((repo,) + vers[0], []).append(
+                            (sid, name, {"published"} if name == "published" else
+                             {"declared_not_published"}, snt))
+                        break
 
     def verdicts(claims, actual_of, label):
         out = []
@@ -3787,26 +3847,36 @@ def state_claims(views, text, as_of=None, subject_story=None):
     supersede = []
     members = views[0] if len(views) == 1 else [{"repo": sl, "bundle": v}
                                                 for sl, v in zip(slugs, views)]
-    for sid, par, _orig, repo, dflt in _claim_scope(views, text, subject_story):
-        for c in link.parse_relation_claims(par, repo, dflt):
+    for sid, par, _orig, repo, dflt in scope:
+        for c in _claims(par, repo, dflt):
             # the parser reads superseded / replaced / consolidated as one
             # relation; only the first two words claim a supersession
             if not _SUPERSEDE_RE.search(c["quote"]) or c["negated"]:
                 continue
             snt = " ".join(par[c["span"][0]:c["span"][1]].split())[:160]
             if c["relation"] == "content_landed_in" and c["subject"]:
-                pairs = [(_claim_item(c["subject"], repo, slugs), _claim_item(x, repo, slugs))
-                         for x in c["targets"]]
+                pairs = [(_claim_item(c["subject"], repo, slugs), _claim_item(x, repo, slugs)
+                          or {"repo": None, "number": None}) for x in c["targets"]]
             elif c["relation"] == "mentions":
                 # "#22 was superseded": an item said superseded, by nothing named
                 pairs = [(_claim_item(x, repo, slugs), None) for x in c["targets"]]
             else:
                 continue
             for it, by in pairs:
-                if (it["repo"], it["number"]) not in closed:
+                if it is None or (it["repo"], it["number"]) not in closed:
                     continue        # not a PR closed without merging: no such claim
-                res = link.record_superseded(members, it, by or it, day=as_of)
-                if res["holds"] or (by is None and res["reason"] == "other_item"):
+                if by is None:
+                    # no successor named: the record's own successor, asked
+                    # again on the day (the statement's date and the state)
+                    first = link.record_superseded(members, it, it, day=as_of)
+                    stored = (first.get("evidence") or {}).get("superseded_by")
+                    res = first if stored is None else link.record_superseded(
+                        members, it, {"repo": it["repo"], "number": int(stored)}, day=as_of)
+                elif by is not None and by.get("number") is None:
+                    continue
+                else:
+                    res = link.record_superseded(members, it, by, day=as_of)
+                if res["holds"]:
                     continue
                 row = {"pr": it["number"], "section": sid, "sentence": snt,
                        "reason": res["reason"]}
@@ -4502,15 +4572,19 @@ def post_facts(text, names=None):
     t2 = _URL_RE.sub(" ", t)
     quotes = sorted({m.group(1) or m.group(2) for m in link._QUOTE_RE.finditer(t2)})
     dates = sorted({m.group(0) for m in link._DATE_IN_PROSE_RE.finditer(t2)})
-    t3 = link._DATE_IN_PROSE_RE.sub(" ", t2)
-    versions = sorted(set(_VERSION_RE.findall(t3)))
-    # item references by the shared resolver (#N; owner/repo#N kept whole)
-    refs = [r for r in link.item_refs(t3) if r["form"] in ("local", "short")]
+    # item references by the shared resolver on the text as written (#N,
+    # owner/repo#N, a link's destination item; a bare URL is a URL fact),
+    # then blanked so their digits are not counts
+    refs = [r for r in _refs(t) if not r["evidence"] and r["number"] is not None
+            and r["form"] != "url"]
     items = sorted({("{}#{}".format(r["slug"], r["number"]) if r["slug"] else str(r["number"]))
                     for r in refs})
+    tb = t
     for r in refs:
         a_, b_ = r["span"]
-        t3 = t3[:a_] + " " * (b_ - a_) + t3[b_:]
+        tb = tb[:a_] + " " * (b_ - a_) + tb[b_:]
+    t3 = link._DATE_IN_PROSE_RE.sub(" ", _URL_RE.sub(" ", tb))
+    versions = sorted(set(_VERSION_RE.findall(t3)))
     t4 = _VERSION_RE.sub(" ", t3)
     numbers = sorted(set(x.replace(",", "") for x, _ in _NUMBER_RE.findall(t4)))
     handles = sorted(set(_HANDLE_RE.findall(t2)))

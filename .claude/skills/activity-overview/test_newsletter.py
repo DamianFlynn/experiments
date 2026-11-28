@@ -2629,7 +2629,12 @@ class TestSocialRecordAsOf(unittest.TestCase):
     def test_h3_a_sentence_starting_with_an_item_is_not_a_heading(self):
         r = newsletter.state_claims([self.v()], "## People\n\n#10 is still open.\n")
         self.assertEqual(r["pr_state_mismatch"][0]["pr"], 10)
+        # a heading is prose to every claim check alike (one scope): a false
+        # state in a heading is reported, as a false relation there is
         r = newsletter.state_claims([self.v()], "## People\n\n### #10 is still open\n")
+        self.assertEqual(r["pr_state_mismatch"][0]["pr"], 10)
+        # a heading that only names an item states nothing
+        r = newsletter.state_claims([self.v()], "## People\n\n### #10\n\nText.\n")
         self.assertEqual(r["pr_state_mismatch"], [])
 
     def test_h4_a_claim_true_only_later_fails_on_the_day(self):
@@ -3344,10 +3349,129 @@ class TestSharedReferences(unittest.TestCase):
                                             slices={"train-issue-5": SLICE})
             self.assertEqual(r["items_not_in_view"], [], add)
 
+    def test_f6_superseded_with_no_successor_named_is_asked_on_the_day(self):
+        # finding 4727686470: #22's record names #11, stated 8 October
+        a = "[#22](" + R + "/pull/22)"
+        self.assertEqual(self.st(a + " was superseded.")["superseded_not_in_view"], [])
+        r = self.st(a + " was superseded.", as_of="2026-10-07")["superseded_not_in_view"]
+        self.assertEqual((r[0]["pr"], r[0]["reason"]), (22, "after_day"))
+
     def test_post_facts_keep_owner_repo_references_whole(self):
         f = newsletter.post_facts("Fixed in #12 and o/s#4, version 1.2.3, 5 modules.")
         self.assertEqual((f["items"], f["numbers"], f["versions"]), (["12", "o/s#4"], ["5"],
                                                                      ["1.2.3"]))
+        # a link is its destination's item, never its label's
+        f = newsletter.post_facts("See [#5](https://github.com/o/s/issues/7).")
+        self.assertEqual(f["items"], ["o/s#7"])
+
+
+class TestMultiRepoReferences(unittest.TestCase):
+    """Fifth review round: two members with the same numbers. Rule 1: an item
+    is (repository, number); Rule 2: references only from link.item_refs, a
+    link from its destination; Rule 3: one normalisation before every parser
+    call; Rule 4: fully qualified claims need no default repository."""
+
+    S = "https://github.com/o/s"
+
+    def views(self):
+        a, b = TestRelationClaimsParsed()._two()
+        p12 = next(p for p in b["prs"] if p["number"] == 12)
+        p12.update(state="open", merged=False)
+        p12.pop("merged_at", None)
+        p13 = next(p for p in b["prs"] if p["number"] == 13)
+        p13.update(state="closed", merged=False, closed_at="2026-10-08T10:00:00Z",
+                   closed_unmerged={"superseded_by": 11, "quote": "superseded by #11",
+                                    "at": "2026-10-08T10:00:00Z"})
+        p13.pop("merged_at", None)
+        b["prs"].append({"number": 50, "title": "x", "author": "sam", "url": self.S + "/pull/50",
+                         "state": "open", "merged": False, "created_at": "2026-10-02T10:00:00Z"})
+        next(p for p in b["prs"] if p["number"] == 11)["body"] = "Waiting on #12."
+        link.build_story_relations(b)
+        return [a, b]
+
+    def st(self, text, **kw):
+        r = newsletter.state_claims(self.views(), "## Stories\n\n" + text + "\n", **kw)
+        return {k: [(x.get("repo"), x.get("pr"), x.get("view") or x.get("reason")) for x in r[k]]
+                for k in r if r[k]}
+
+    def rel(self, text, **kw):
+        r = newsletter.relation_claims(self.views(), "## Stories\n\n" + text + "\n", **kw)
+        return [(x["subject"], x["target"], x["reason"]) for x in r["relations_not_in_view"]]
+
+    def items(self, text):
+        return newsletter.check_newsletter(self.views(), "## Stories\n\n" + text + "\n")[
+            "items_not_in_view"]
+
+    def test_f1_a_link_is_its_destination_never_its_label(self):
+        # finding 4727686350
+        S = self.S
+        self.assertEqual(self.st("### o/r\n\n[#12](" + S + "/pull/12) is still open."), {})
+        self.assertEqual(self.st("### o/s\n\n[#12](" + R + "/pull/12) is still open."),
+                         {"pr_state_mismatch": [("o/r", 12, "merged")]})
+        # a label naming another number adds no second PR
+        self.assertEqual(self.st("### o/r\n\n[#13](" + R + "/pull/12) is still open."),
+                         {"pr_state_mismatch": [("o/r", 12, "merged")]})
+        self.assertEqual(self.st("https://github.com/o/r/pull/12 is still open."),
+                         {"pr_state_mismatch": [("o/r", 12, "merged")]})
+
+    def test_f2_an_item_already_named_is_keyed_by_repository(self):
+        # finding 4727686375: o/s#50 exists, o/r#50 does not
+        self.assertEqual(self.items("### o/r\n\nSee o/s#50 and #50."), [{"number": 50, "repo": "o/r"}])
+        self.assertEqual(self.items("### o/r\n\nSee [#99](" + self.S + "/pull/99)."),
+                         [{"number": 99, "repo": "o/s"}])
+        self.assertEqual(self.items("### o/r\n\nSee [#99](" + R + "/pull/12)."), [])
+
+    def test_f3_an_emphasised_colon_cue_carries_its_list(self):
+        # finding 4727686394
+        r = self.rel("### o/s\n\n#11 **waited on:**\n- #12\n- #13")
+        self.assertEqual(r, [("o/s#11", "o/s#13", "no_evidence")])
+        r = newsletter.relation_claims([TestStoryRelations().v()], "## Stories\n\n#30 **depended "
+                                       "on:**\n- #12\n- #13\n")["relations_not_in_view"]
+        self.assertEqual([x["target"] for x in r], ["o/r#13"])
+
+    def test_f4_qualified_claims_need_no_repository(self):
+        # finding 4727686416: two members linked, no heading
+        S = self.S
+        self.assertEqual(self.rel("[o/r#30](" + R + "/pull/30) depended on [o/s#11](" + S +
+                                  "/pull/11)."), [])
+        self.assertEqual(self.rel("[o/r#1](" + R + "/pull/1) depends on [o/s#2](" + S + "/pull/2)."),
+                         [("o/r#1", "o/s#2", "no_evidence")])
+        self.assertEqual(self.rel("o/r#30 depends on o/s#13."), [("o/r#30", "o/s#13", "no_evidence")])
+        self.assertEqual(self.st("[o/r#12](" + R + "/pull/12) and [o/s#12](" + S + "/pull/12) "
+                                 "differ. o/r#12 is still open."),
+                         {"pr_state_mismatch": [("o/r", 12, "merged")]})
+        # an unqualified reference there has no repository: not checked
+        self.assertEqual(self.rel("[o/r#30](" + R + "/pull/30) and [o/s#11](" + S + "/pull/11): "
+                                  "o/r#30 depended on #13."), [])
+
+    def test_f5_the_quote_fallback_compares_both_resolved_ends(self):
+        # finding 4727686439: a view without the in-story layer
+        v = TestStoryRelations().v()
+        v["prs"].append({"number": 33, "title": "x", "author": "sam", "url": R + "/pull/33",
+                         "state": "open", "merged": False, "created_at": "2026-10-03T10:00:00Z"})
+        next(t for t in v["trains"] if t["id"] == "train-pr-30")["prs"] = [30, 33]
+        for r in v["stories"]["all"]:
+            r.pop("inner_relations", None)
+
+        def bad(text):
+            return newsletter.relation_claims([v], "## Stories\n\n" + text + "\n")[
+                "relations_not_in_view"]
+        claim = "[#33](" + R + "/pull/33) is blocking [#30](" + R + "/pull/30)"
+        self.assertEqual(bad(claim + ": its author wrote \"which is blocking #30\"."), [])
+        self.assertTrue(bad(claim + ": its author wrote \"#31 is blocking #30\"."))
+        self.assertTrue(bad(claim + ": its author wrote \"which is blocking o/s#30\"."))
+
+    def test_supersession_and_state_per_member(self):
+        self.assertEqual(self.st("### o/s\n\n#13 was superseded by #11."), {})
+        self.assertEqual(self.st("### o/s\n\n#13 was superseded by o/r#11."),
+                         {"superseded_not_in_view": [("o/s", 13, "other_item")]})
+        self.assertEqual(self.st("### o/s\n\n#13 was superseded.", as_of="2026-10-07"),
+                         {"superseded_not_in_view": [("o/s", 13, "after_day")]})
+        self.assertEqual(self.st("### o/r\n\n#12 is still open."),
+                         {"pr_state_mismatch": [("o/r", 12, "merged")]})
+        self.assertEqual(self.st("### o/s\n\n#12 is still open."), {})
+        self.assertEqual(self.st("### o/r #12 is still open\n\nText."),
+                         {"pr_state_mismatch": [("o/r", 12, "merged")]})
 
 
 class TestThemeCheck(unittest.TestCase):
