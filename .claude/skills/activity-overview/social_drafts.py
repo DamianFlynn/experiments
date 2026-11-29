@@ -108,7 +108,7 @@ def _tail(channel, link, hashtags):
     the hashtags for LinkedIn."""
     if channel == "x":
         return " " + link
-    tags = " ".join("#" + t.lstrip("#") for t in hashtags[:newsletter.LINKEDIN_HASHTAGS])
+    tags = " ".join("#" + t.lstrip("#") for t in hashtags[:newsletter.LINKEDIN_HASHTAGS])   # [:None] is every one
     return "\n\n" + link + ("\n\n" + tags if tags else "")
 
 

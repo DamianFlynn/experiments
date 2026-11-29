@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(__file__))
 import link  # noqa: E402
@@ -2125,8 +2126,12 @@ class TestSocialPosts(unittest.TestCase):
                          4 + newsletter.X_LINK_WEIGHT)
         long = self.POST.replace("with the Redis zone", "with the Redis zone " + "and more " * 40)
         self.assertIn("too_long", self.check(long)["posts"][0])
+        # hashtags are not capped; a cap, when one is set, is enforced
         tags = self.POST.replace("#Bicep #Azure", "#Bicep #Azure #IaC #Cloud")
-        self.assertIn("too_many_hashtags", self.check(tags)["posts"][1])
+        self.assertIsNone(newsletter.LINKEDIN_HASHTAGS)
+        self.assertNotIn("too_many_hashtags", self.check(tags)["posts"][1])
+        with mock.patch.object(newsletter, "LINKEDIN_HASHTAGS", 3):
+            self.assertIn("too_many_hashtags", self.check(tags)["posts"][1])
         md = self.POST.replace("It adds the Redis zone.", "It adds the **Redis** zone.")
         self.assertIn("markdown", self.check(md)["posts"][1])
 
