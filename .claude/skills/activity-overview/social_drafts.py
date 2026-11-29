@@ -38,7 +38,11 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augus
           "September", "October", "November", "December")
 DEFAULTS = {"enabled": True, "owner": None, "visibility": "shared",
             "piece": "{stream}-{month}", "channels": list(newsletter.SOCIAL_CHANNELS),
-            "hashtags": [], "tags": ["social"]}
+            "hashtags": [], "tags": ["social"],
+            # kinds of post that are not drafted: each is one line of little use
+            # to a follower, and a busy repository has dozens a month
+            "skip_kinds": ["closed_not_planned", "closed_after_post",
+                           "merged_no_release", "merged_release_unknown"]}
 
 
 class SocialError(ValueError):
@@ -62,6 +66,8 @@ def social_settings(raw, stream=None):
     unknown = sorted(set(out) - set(DEFAULTS) - {"notes_dir", "since"})
     if unknown:
         raise SocialError("streams file: social: unknown key(s) {}".format(", ".join(unknown)))
+    if not isinstance(out["skip_kinds"], list):
+        raise SocialError("streams file: social.skip_kinds must be a list")
     bad = [c for c in out["channels"] if c not in newsletter.SOCIAL_CHANNELS]
     if bad:
         raise SocialError("streams file: social: unknown channel(s) {}".format(", ".join(bad)))
@@ -432,7 +438,8 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
         cand = newsletter.social_candidates(newsletter.join_members(views))
         rows = [r for r in cand["posts"] + cand["weekly"]
                 if start <= r["day"] <= yesterday and not r["must_state"].get("pending")
-                and r["post_id"] not in drafted]
+                and r["post_id"] not in drafted
+                and r["trigger"] not in settings["skip_kinds"]]
         if not rows:
             log("{} {}: nothing new to draft".format(stream["id"], first.isoformat()[:7]))
             continue

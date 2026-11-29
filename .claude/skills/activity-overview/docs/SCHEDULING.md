@@ -934,7 +934,10 @@ It is off until the streams file names a notes folder:
 ```
 
 A stream may carry its own `social` object over these (`"hashtags": ["Bicep"]`,
-`"enabled": false`, `"piece": "{stream}-{month}"`). `since` (a day) sets where the first run
+`"enabled": false`, `"piece": "{stream}-{month}"`). `skip_kinds` lists the kinds of post that are not drafted; by default the four that are one
+line of little use to a follower and that a busy repository has dozens of a month:
+`closed_not_planned`, `closed_after_post`, `merged_no_release` and `merged_release_unknown`
+(`"skip_kinds": []` drafts every kind). `since` (a day) sets where the first run
 starts; without it the first run drafts **yesterday only**, never a month of history.
 
 **What a run does**, per enabled stream, for the previous and the current month's store:
