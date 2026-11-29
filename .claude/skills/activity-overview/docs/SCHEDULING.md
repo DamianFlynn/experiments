@@ -912,6 +912,66 @@ The skill's flow (SKILL.md): **scheduled job gathers → `schedule.py latest` �
 `--check-story` / `--check-newsletter`**. Without a scheduled workspace (no streams file,
 or `latest` refuses and you choose not to override), it gathers on demand as before.
 
+## 13b. Nightly social-post drafts
+
+`social_drafts.py` runs after the gather (the wrappers call it) and writes the day's
+social posts as **draft notes for review**. Nothing is posted, and no model writes the
+text: each post is one fixed, neutral sentence per kind of post, built from what the daily
+outline says the post must state (`reference/social.md`), then checked with the same
+`--check-post` rules. The owner edits and approves the notes; the voice pass and the
+posting service come after.
+
+It is off until the streams file names a notes folder:
+
+```json
+"social": {
+  "notes_dir": "~/notes/areas/me/content",
+  "owner": "[[me]]",
+  "visibility": "shared",
+  "channels": ["x", "linkedin"],
+  "tags": ["social"]
+}
+```
+
+A stream may carry its own `social` object over these (`"hashtags": ["Bicep"]`,
+`"enabled": false`, `"piece": "{stream}-{month}"`). `since` (a day) sets where the first run
+starts; without it the first run drafts **yesterday only**, never a month of history.
+
+**What a run does**, per enabled stream, for the previous and the current month's store:
+
+1. builds the month's view per repository under `<stream>/social/views/<YYYY-MM>/` (the
+   newsletter's own views are not touched; stores are only read);
+2. takes the posts whose day is from the start day up to **yesterday** (UTC), not pending,
+   and not drafted before (`<stream>/social/drafted.json`);
+3. writes each post's text for each channel, and checks them;
+4. writes one note per post and channel to
+   `<notes_dir>/<stream>-<YYYY-MM>/posts/social-<day>-<channel>-….md`, and an `index.md` for
+   that period (a blog piece at status `idea`) when there is none. An existing note is never
+   overwritten, so an edited draft is safe.
+
+**The note.** The body is the post text alone, so the posting step can take it as it
+stands. Everything else is a property: `type: draft-post`, `status: draft`, `channel`,
+`post_day`, `post_id` (the outline's id, the ledger key of `reference/social.md`),
+`post_kind`, `stream`, `repository`, `source_url`, `length`, and `check`:
+
+| `check` | Meaning |
+|---|---|
+| `passed` | the text passes the post check |
+| `failed` | it does not; `check_problems` lists why (for example a release of twenty versions that cannot fit one post) |
+| `not_written` | this step has no sentence for that kind of post; the note carries the facts instead |
+
+People are named by display name only, where the outline row gives one; no handle is ever
+written. The texts are plain and short on purpose: they state the facts and the link, and
+leave the telling to the owner or the voice pass.
+
+```bash
+python3 social_drafts.py --streams streams.json --dry-run            # list, write no note
+python3 social_drafts.py --streams streams.json --since 2026-11-01   # reach back once
+```
+
+Exit 0 also when there was nothing to draft; 1 when a stream failed (the others are still
+drafted); 2 for a usage or settings error. With `--dry-run` the views are still built.
+
 ## 13a. After a code upgrade: offline recompute
 
 Some facts are derived from the clone and can be recomputed without the API when the code
