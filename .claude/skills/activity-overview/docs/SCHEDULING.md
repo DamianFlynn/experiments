@@ -934,7 +934,8 @@ It is off until the streams file names a notes folder:
 ```
 
 A stream may carry its own `social` object over these (`"hashtags": ["Bicep"]`,
-`"enabled": false`, `"piece": "{stream}-{month}"`). `skip_kinds` lists the kinds of post that are not drafted; by default the four that are one
+`"enabled": false`, `"piece": "{stream}-{month}"`). `hashtags` end a LinkedIn post, all of them; an X post takes the first of them that still
+fit its length, at most `x_hashtags` (default 2; 0 for none). `skip_kinds` lists the kinds of post that are not drafted; by default the four that are one
 line of little use to a follower and that a busy repository has dozens of a month:
 `closed_not_planned`, `closed_after_post`, `merged_no_release` and `merged_release_unknown`
 (`"skip_kinds": []` drafts every kind). `since` (a day) sets where the first run

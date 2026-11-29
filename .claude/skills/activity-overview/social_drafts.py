@@ -39,6 +39,9 @@ MONTHS = ("January", "February", "March", "April", "May", "June", "July", "Augus
 DEFAULTS = {"enabled": True, "owner": None, "visibility": "shared",
             "piece": "{stream}-{month}", "channels": list(newsletter.SOCIAL_CHANNELS),
             "hashtags": [], "tags": ["social"],
+            # an X post takes the first of the hashtags that fit its length, at
+            # most this many (0: none)
+            "x_hashtags": 2,
             # kinds of post that are not drafted: each is one line of little use
             # to a follower, and a busy repository has dozens a month
             "skip_kinds": ["closed_not_planned", "closed_after_post",
@@ -66,6 +69,9 @@ def social_settings(raw, stream=None):
     unknown = sorted(set(out) - set(DEFAULTS) - {"notes_dir", "since"})
     if unknown:
         raise SocialError("streams file: social: unknown key(s) {}".format(", ".join(unknown)))
+    if not isinstance(out["x_hashtags"], int) or isinstance(out["x_hashtags"], bool) \
+            or out["x_hashtags"] < 0:
+        raise SocialError("streams file: social.x_hashtags must be a whole number, 0 or more")
     if not isinstance(out["skip_kinds"], list):
         raise SocialError("streams file: social.skip_kinds must be a list")
     bad = [c for c in out["channels"] if c not in newsletter.SOCIAL_CHANNELS]
@@ -124,7 +130,7 @@ def _quoted_title(title):
     return '"{}"'.format(str(title or "").replace("`", "").replace('"', "'").strip())
 
 
-def draft_text(row, channel, repo, hashtags=()):
+def draft_text(row, channel, repo, hashtags=(), x_hashtags=0):
     """The neutral text of one post for one channel, from what its outline row
     must state; None for a kind of post this step has no sentence for (the
     note then says so and carries the facts). Plain text, facts only. On X a
@@ -133,6 +139,13 @@ def draft_text(row, channel, repo, hashtags=()):
     text = _draft_text(row, channel, repo, hashtags, False)
     if text and channel == "x" and newsletter.x_length(text) > newsletter.X_LIMIT:
         text = _draft_text(row, channel, repo, hashtags, True)
+    if text and channel == "x":
+        # the first hashtags, in the settings' order, while the post still fits
+        for tag in list(hashtags)[:max(0, int(x_hashtags or 0))]:
+            longer = "{} #{}".format(text, tag.lstrip("#"))
+            if newsletter.x_length(longer) > newsletter.X_LIMIT:
+                break
+            text = longer
     return text
 
 
@@ -447,7 +460,8 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
         for row in rows:
             repo = row.get("repo") or default_repo
             for ch in settings["channels"]:
-                text = draft_text(row, ch, repo, settings["hashtags"])
+                text = draft_text(row, ch, repo, settings["hashtags"],
+                                  settings["x_hashtags"])
                 texts[(row["post_id"], ch)] = text
                 if text is not None:
                     blocks.append(post_block(row, ch, text))

@@ -129,6 +129,22 @@ class TestText(unittest.TestCase):
             self.assertIn("More versions were published with it.", text)
             self.assertIn(first["url"], text)
 
+    def test_x_takes_the_first_hashtags_that_fit(self):
+        row = BY_TRIGGER["owner_added"]
+        plain = sd.draft_text(row, "x", REPO, ["Bicep", "Azure", "IaC"])
+        self.assertNotIn("#", plain)                      # none unless asked
+        two = sd.draft_text(row, "x", REPO, ["Bicep", "Azure", "IaC"], 2)
+        self.assertEqual(two, plain + " #Bicep #Azure")
+        self.assertLessEqual(newsletter.x_length(two), newsletter.X_LIMIT)
+        # a tag that would take the post over the limit is left out, and so are
+        # the ones after it
+        room = newsletter.X_LIMIT - newsletter.x_length(plain)
+        big = "B" * room                                  # " #" + big is over by 2
+        self.assertEqual(sd.draft_text(row, "x", REPO, [big, "Azure"], 2), plain)
+        self.assertEqual(sd.DEFAULTS["x_hashtags"], 2)
+        with self.assertRaises(sd.SocialError):
+            sd.social_settings({"social": {"notes_dir": "/n", "x_hashtags": -1}})
+
     def test_unknown_kind_has_no_text(self):
         row = dict(BY_TRIGGER["published"], trigger="something_new")
         self.assertIsNone(sd.draft_text(row, "x", REPO))
