@@ -305,8 +305,10 @@ def build_fetch_cmd(clone_dir, from_date, depth1=False):
 
 # git's messages when `--shallow-since` matches no commit on any fetched ref (the
 # repo has been quiet since before `from - margin`). Only THIS failure falls back
-# to --depth=1; any other clone/fetch error (network, auth, missing repo) raises
-# (and one that merely shares the second message fails again at depth 1).
+# to --depth=1; any other clone/fetch error (network, auth, missing repo) raises.
+# The second message is a generic one: after the fallback the caller checks that
+# the tip really is older than the bound (depth1_fallback_problem) and fails the
+# gather when it is not.
 #   * "no commits selected for shallow requests": the server's own refusal, as a
 #     local or file:// remote gives it;
 #   * "error processing shallow info": what git 2.54 / 2.55 print against
@@ -340,6 +342,44 @@ def _shallow_or_depth1(run, build):
             raise
     run(build(True))
     return True
+
+
+# git reads the date-only `--shallow-since` bound at the current time of day in
+# the local zone, so a commit made on the bound day itself may rightly be left
+# out. A tip committed from this many days after the bound day (00:00 UTC) on is
+# past the bound in every zone at every time of day.
+_QUIET_TIP_SLACK_DAYS = 2
+
+
+def depth1_fallback_problem(clone_dir, from_date, run=None):
+    """After a depth-1 fallback, whether the walked branch really is quiet.
+
+    The fallback is taken on git's message alone, and "error processing shallow
+    info" is a generic one: a remote can give it for another reason. A quiet
+    branch has its tip BEFORE the clone bound (`from_date` minus the margin). So
+    read the committer date of the checked-out tip: None when it is before the
+    bound (within _QUIET_TIP_SLACK_DAYS, see above) or cannot be read; else a
+    sentence saying the branch is not quiet, with the tip's date and the bound.
+    The caller fails the gather on it instead of treating the walks as empty."""
+    run = run or run_git
+    bound = _shift_date(from_date, -_clone_margin_days())
+    try:
+        limit = datetime.datetime.combine(
+            datetime.date.fromisoformat(bound[:10])
+            + datetime.timedelta(days=_QUIET_TIP_SLACK_DAYS),
+            datetime.time(0), tzinfo=datetime.timezone.utc).timestamp()
+        out = run(["git", "-C", clone_dir, "log", "-1", "--format=%ct %cI",
+                   "HEAD"]).strip()
+        stamp, _, iso = out.partition(" ")
+        tip = int(stamp)
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if tip < limit:
+        return None
+    return (f"the walked branch is not quiet: its tip was committed {iso}, after "
+            f"the clone bound {bound} (--from minus {_clone_margin_days()} days), "
+            f"yet the bounded clone was refused and only the tip could be "
+            f"fetched (--depth=1)")
 
 
 def _default_branch(clone_dir, run):
@@ -10282,6 +10322,17 @@ def acquire(args, env):
             f"the remote default {remote_default!r}: commits, code events and "
             f"structure come from {base_branch!r}\n")
     if clone_mode == "depth1-fallback":
+        # The fallback is taken on git's message; make sure the branch is quiet
+        # before the walks are treated as empty (a thin store still validates).
+        problem = depth1_fallback_problem(clone_dir, frm)
+        if problem:
+            raise SystemExit(
+                f"error: {owner}/{repo}: {problem}. The commit walks would be "
+                f"empty while the window has history, so nothing is gathered. "
+                f"Run it again; if it repeats, the remote or this git version "
+                f"refuses the bounded request: remove {clone_dir} and retry, or "
+                f"check `git clone --shallow-since={_shift_date(frm, -_clone_margin_days())}` "
+                f"against the remote by hand")
         sys.stderr.write(
             f"note: {owner}/{repo} has no commits on the walked branch since the "
             f"clone bound (--from minus {_clone_margin_days()} days); fetched at "

@@ -1950,6 +1950,42 @@ def _marker_problem(state, windows):
     return None
 
 
+def _depth1_merged_prs(conn, project, repo, window, wmeta):
+    """The numbers of the stored pull requests merged into the walked branch
+    inside `window`, when that window was cloned at depth 1; else []. With no
+    stored base branch for the window every merged pull request counts (as the
+    views count them); a pull request with no `base` counts too."""
+    frm, to = window
+    if not (isinstance(frm, str) and isinstance(to, str)):
+        return []
+    wstr = _window_str(window)
+    try:
+        info = json.loads(wmeta.get("clone:", {}).get(wstr, (None, "null"))[1])
+    except ValueError:
+        return []
+    if not isinstance(info, dict) or info.get("clone_mode") != "depth1-fallback":
+        return []
+    try:
+        br = json.loads(wmeta.get("branches:", {}).get(wstr, (None, "null"))[1])
+    except ValueError:
+        br = None
+    base = br.get("base_branch") if isinstance(br, dict) else None
+    out = []
+    for n in _repo_nodes(conn, project, repo, "social"):
+        local = graphstore.local_id(n["id"], project, repo)
+        data = n["data"]
+        if not local.startswith("pr-") or not isinstance(data, dict):
+            continue
+        merged = data.get("merged_at")
+        if not isinstance(merged, str) or not frm[:10] <= merged[:10] <= to[:10]:
+            continue
+        if base and data.get("base") and data["base"] != base:
+            continue
+        num = data.get("number")
+        out.append(num if isinstance(num, int) else local[3:])
+    return sorted(out, key=str)
+
+
 def _meta_details(conn, project, repo):
     """The ERROR details of check_meta_integrity, and an INFO summary."""
     details = []
@@ -2051,6 +2087,18 @@ def _meta_details(conn, project, repo):
             why = _fact_shape_problem(fk, value)
             if why:
                 err(key, why, fact=fk)
+    # a window cloned at depth 1 (the walked branch was quiet) holds no pull
+    # request merged into that branch in the window
+    for w in windows:
+        hit = _depth1_merged_prs(conn, project, repo, w, wmeta)
+        if hit:
+            err("clone:{}/{}:{}".format(project, repo, _window_str(w)),
+                "clone_mode is depth1-fallback (the walked branch had no commit "
+                "since the clone bound, so the commit walks were skipped), yet "
+                "{} pull request(s) were merged into it in the window: the "
+                "fallback was taken for another reason and the window's commits "
+                "are missing; gather the window again".format(len(hit)),
+                window=_window_str(w), merged_prs=hit)
     skey = graphstore._clone_sha_key(project, repo)
     sha = graphstore.get_meta(conn, skey)
     if sha is not None and not _SHA_RE.match(sha):
@@ -2087,6 +2135,10 @@ def check_meta_integrity(conn, project, repo):
       names a gathered window and has the writer's shape; every `fact:`
       value hashes to its key and has the shape of each key that references
       it (swapped refs); `clone_sha:` is a commit sha.
+    - a window cloned at depth 1 (`clone_mode` depth1-fallback: the walked
+      branch was quiet, the commit walks skipped) holds no pull request merged
+      into that branch in the window; one that does is an ERROR (the fallback
+      was taken for another reason, the window's commits are missing).
 
     Outside it (documented in STORE.md): a value changed together with its
     key and ref, and a plausible `branches:` / `ref_date:` / `clone:` value.
