@@ -2430,11 +2430,14 @@ class AppTokens:
     def mint(self):
         jwt = self.jwt()
         inst = self.installation(jwt)
-        # read access only: every permission the installation holds, at `read`
-        perms = {k: "read" for k in sorted(inst.get("permissions") or {})} \
-            or {"metadata": "read"}
+        # read access only: every permission the installation holds, at `read`.
+        # An installation that holds none (an app registered with everything at
+        # "No access") is asked for nothing: GitHub answers 422 to a request
+        # for a permission the installation does not hold, `metadata` included,
+        # and a token without permissions still reads public repositories.
+        perms = {k: "read" for k in sorted(inst.get("permissions") or {})}
         status, _h, body = self.api("POST", "{}/app/installations/{}/access_tokens".format(
-            API, inst["id"]), jwt, {"permissions": perms})
+            API, inst["id"]), jwt, {"permissions": perms} if perms else None)
         if status != 201:
             raise AuthError(_refusal("GitHub refused the installation token", status, body))
         data = json.loads(body)

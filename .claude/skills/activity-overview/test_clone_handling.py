@@ -82,6 +82,29 @@ class TestPrepareCloneFresh(_RepoCase):
         self.assertEqual(self.head(self.clone), last)   # HEAD available for IaC/CODEOWNERS
         self.assertEqual(self.log(self.clone), [last])  # depth 1
 
+    def test_quiet_repo_message_of_a_hosted_remote_falls_back_too(self):
+        # against a hosted remote over https, git 2.54 / 2.55 print another
+        # message for the same quiet-repository refusal
+        for text in ("fatal: no commits selected for shallow requests",
+                     "Cloning into 'c'...\nfatal: error processing shallow info: 4"):
+            with self.subTest(text=text):
+                ran = []
+
+                def run(cmd, text=text, ran=ran):
+                    ran.append(cmd)
+                    if cmd == "shallow":
+                        raise RuntimeError("command failed (exit 128): git clone\n" + text)
+
+                used = gather._shallow_or_depth1(
+                    run, lambda d1: "depth1" if d1 else "shallow")
+                self.assertTrue(used)
+                self.assertEqual(ran, ["shallow", "depth1"])
+
+        def boom(cmd):
+            raise RuntimeError("command failed (exit 128): fatal: repository not found")
+        with self.assertRaises(RuntimeError):
+            gather._shallow_or_depth1(boom, lambda d1: "x")
+
     def test_other_clone_failures_still_raise(self):
         self.commit("a", "2026-05-20")
         with self.assertRaises(RuntimeError):

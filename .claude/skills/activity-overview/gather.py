@@ -303,10 +303,17 @@ def build_fetch_cmd(clone_dir, from_date, depth1=False):
             _shallow_selector(from_date, depth1), "origin"]
 
 
-# git's message when `--shallow-since` matches no commit on any fetched ref (the
+# git's messages when `--shallow-since` matches no commit on any fetched ref (the
 # repo has been quiet since before `from - margin`). Only THIS failure falls back
-# to --depth=1; any other clone/fetch error (network, auth, missing repo) raises.
-_NO_SHALLOW_COMMITS = "no commits selected for shallow requests"
+# to --depth=1; any other clone/fetch error (network, auth, missing repo) raises
+# (and one that merely shares the second message fails again at depth 1).
+#   * "no commits selected for shallow requests": the server's own refusal, as a
+#     local or file:// remote gives it;
+#   * "error processing shallow info": what git 2.54 / 2.55 print against
+#     github.com over https, where the server ends the shallow section empty
+#     (seen on macOS: `fatal: error processing shallow info: 4`).
+_NO_SHALLOW_COMMITS = ("no commits selected for shallow requests",
+                       "error processing shallow info")
 
 
 def _normalize_remote(url):
@@ -329,7 +336,7 @@ def _shallow_or_depth1(run, build):
         run(build(False))
         return False
     except RuntimeError as exc:
-        if _NO_SHALLOW_COMMITS not in str(exc):
+        if not any(m in str(exc) for m in _NO_SHALLOW_COMMITS):
             raise
     run(build(True))
     return True
