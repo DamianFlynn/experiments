@@ -105,7 +105,9 @@ Both forms state the same facts; neither adds one.
   One link, to the tag of the published version, else the pull request, else the module; a
   deprecation post that names a replacement carries a second link, to the replacement.
 - **LinkedIn**: a short paragraph or three, at most `LINKEDIN_LIMIT` (1,200) characters (URLs
-  at their full length), plain text, at most `LINKEDIN_HASHTAGS` (3) hashtags.
+  at their full length), plain text. Hashtags are not capped (`LINKEDIN_HASHTAGS` is unset;
+  set a number and the check fails a post with more, `too_many_hashtags`); they still count
+  toward the length.
 - **URLs** are read once (`_post_urls`): trailing sentence punctuation is not part of a link,
   for the length, the required links and the voice-pass facts alike.
 - **Dependencies**: a post for a story that waits on another item may say so in the LinkedIn

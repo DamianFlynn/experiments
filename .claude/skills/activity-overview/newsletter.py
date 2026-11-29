@@ -3991,7 +3991,9 @@ SOCIAL_CHANNELS = ("x", "linkedin")
 X_LIMIT = 280               # X's weighted length, a link counted as X_LINK_WEIGHT
 X_LINK_WEIGHT = 23          # every URL is shortened to a fixed-length link on X
 LINKEDIN_LIMIT = 1200       # our cap for a short LinkedIn post (plain text)
-LINKEDIN_HASHTAGS = 3
+# No cap on the hashtags of a LinkedIn post (the owner's decision); a number here
+# makes the post check fail a post with more (`too_many_hashtags`).
+LINKEDIN_HASHTAGS = None
 SOCIAL_TRIGGERS = ("published", "merged_not_published", "merged_release_unknown",
                    "merged_no_release",
                    "new_module_proposed", "breaking_declared_open", "owner_added",
@@ -4687,7 +4689,7 @@ def check_posts(views, text, registry=None, against=None, hold_days=SOCIAL_HOLD_
             if r["length"] > LINKEDIN_LIMIT:
                 r["too_long"] = {"limit": LINKEDIN_LIMIT, "length": r["length"]}
             tags = _HASHTAG_RE.findall(_URL_RE.sub(" ", body))
-            if len(tags) > LINKEDIN_HASHTAGS:
+            if LINKEDIN_HASHTAGS is not None and len(tags) > LINKEDIN_HASHTAGS:
                 r["too_many_hashtags"] = tags
         md = _MARKDOWN_RE.findall(_URL_RE.sub(" ", body))
         if md:
