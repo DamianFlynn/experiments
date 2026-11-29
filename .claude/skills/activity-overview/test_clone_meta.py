@@ -158,6 +158,50 @@ class TestTrustCheckStaysGreen(unittest.TestCase):
         self.assertTrue(rep.ok, [c for c in rep.checks if not c["ok"]])
 
 
+class TestDepth1FallbackWithMergedWork(unittest.TestCase):
+    """A window gathered at depth 1 ("the walked branch was quiet") cannot hold
+    a pull request merged into that branch in the window: the trust check
+    says so instead of passing a store whose commit walks were skipped."""
+
+    def _bundle(self, clone_mode, pr_base="main", base_branch="main"):
+        b = _window(*MAY, clone_mode, [])
+        b["meta"]["base_branch"] = base_branch
+        b["meta"]["branches"] = [base_branch] if base_branch else []
+        for pr in b["prs"]:
+            pr["base"] = pr_base            # PR 42, merged 2026-05-10
+        return b
+
+    def _meta_check(self, conn):
+        rep = validate.validate(conn, "o", "r")
+        return rep, [c for c in rep.checks if c["name"] == "meta_integrity"][0]
+
+    def test_merged_into_the_walked_branch_is_an_error(self):
+        rep, meta = self._meta_check(_store(self._bundle("depth1-fallback")))
+        self.assertFalse(rep.ok)
+        self.assertFalse(meta["ok"])
+        hit = [d for d in meta["details"] if d.get("severity") == validate.ERROR]
+        self.assertEqual(len(hit), 1, hit)
+        self.assertEqual(hit[0]["meta_key"], "clone:o/r:2026-05-01:2026-05-31")
+        self.assertEqual(hit[0]["merged_prs"], [42])
+        self.assertIn("depth1-fallback", hit[0]["problem"])
+
+    def test_unknown_base_branch_counts_every_merged_pr(self):
+        rep, meta = self._meta_check(_store(
+            self._bundle("depth1-fallback", pr_base="main", base_branch=None)))
+        self.assertFalse(meta["ok"])
+
+    def test_merged_into_another_branch_is_not(self):
+        rep, meta = self._meta_check(_store(
+            self._bundle("depth1-fallback", pr_base="release/1")))
+        self.assertTrue(meta["ok"], meta["details"])
+
+    def test_a_walked_window_is_not(self):
+        for mode in ("fresh", "fetched", "none"):
+            with self.subTest(mode=mode):
+                rep, meta = self._meta_check(_store(self._bundle(mode)))
+                self.assertTrue(meta["ok"], meta["details"])
+
+
 if __name__ == "__main__":
     unittest.main()
 

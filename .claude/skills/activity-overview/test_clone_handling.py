@@ -237,6 +237,58 @@ class TestAcquireCloneStep(_RepoCase):
         self.assertEqual(b["symbol_events"], [])
         self.assertEqual(b["meta"]["clone_sha"], last)
 
+    def _shallow_refused(self, text="fatal: error processing shallow info: 4"):
+        """run_git with every `--shallow-since` request refused with `text`,
+        as a remote does for a reason that is not a quiet repository."""
+        real = gather.run_git
+
+        def run(args, *a, **kw):
+            if any(str(x).startswith("--shallow-since") for x in args):
+                raise RuntimeError("command failed (exit 128): git\n" + text)
+            return real(args, *a, **kw)
+        return mock.patch.object(gather, "run_git", run)
+
+    def test_shallow_refusal_on_an_active_repo_fails_the_gather(self):
+        # the generic message, but the branch has a commit in the window: the
+        # repository is not quiet, so a depth-1 store would be thin, not true
+        self.commit("a", "2026-03-01")
+        self.commit("b", "2026-05-20")
+        with self._shallow_refused():
+            with self.assertRaises(SystemExit) as cm:
+                self._acquire()
+        msg = str(cm.exception)
+        self.assertIn("is not quiet", msg)
+        self.assertIn("2026-05-20", msg)       # the tip's committer date
+        self.assertIn("2026-05-04", msg)       # the clone bound
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "s.db")))
+
+    def test_shallow_refusal_on_an_active_repo_fails_a_reused_clone_too(self):
+        self.commit("a", "2026-03-01")
+        self.commit("b", "2026-05-20")
+        self._acquire()                         # leaves a clone on disk
+        self.commit("c", "2026-05-25")
+        with self._shallow_refused():
+            with self.assertRaises(SystemExit) as cm:
+                self._acquire()
+        self.assertIn("is not quiet", str(cm.exception))
+
+    def test_shallow_refusal_on_a_quiet_repo_still_falls_back(self):
+        self.commit("a", "2026-03-01")
+        last = self.commit("b", "2026-03-10")
+        with self._shallow_refused():
+            b = self._acquire()
+        self.assertEqual(b["meta"]["clone_mode"], "depth1-fallback")
+        self.assertEqual(b["commits"], [])
+        self.assertEqual(b["meta"]["clone_sha"], last)
+
+    def test_tip_on_the_bound_day_is_still_quiet(self):
+        # git reads a date-only bound at the current time of day, so a tip
+        # committed on the bound day may rightly be left out: not a failure
+        self.commit("a", "2026-05-04")          # --from 2026-05-18 minus 14 days
+        with self._shallow_refused():
+            b = self._acquire()
+        self.assertEqual(b["meta"]["clone_mode"], "depth1-fallback")
+
     def test_second_acquire_into_same_dir_sees_new_commit(self):
         self.commit("a", "2026-05-19")
         b1 = self._acquire()

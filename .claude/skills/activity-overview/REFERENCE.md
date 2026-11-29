@@ -222,7 +222,10 @@ An existing `--clone-dir` that is a clone of the same repo is **fetched** to tha
 (and the base branch head checked out: the default, or `--branches`' first entry fetched
 under the same bound) instead of re-cloned; `--no-clone` never creates
 a clone (it fetches an existing one, or gathers API data only when there is none). A repo
-with no commits since the bound is cloned at `--depth=1` and contributes no commits.
+with no commits since the bound is cloned at `--depth=1` and contributes no commits. After
+that fallback gather reads the committer date of the checked-out tip: when it is two days
+or more past the bound the branch is not quiet (the bounded request was refused for another
+reason), and the gather fails with that message instead of storing a window with no commits.
 `meta.clone_mode` records `fresh` / `fetched` / `depth1-fallback` / `none`.
 The clone is also partial (`--filter=blob:none`): file contents are fetched from GitHub
 while the history walks run, so a gather needs the network for its whole run. A git

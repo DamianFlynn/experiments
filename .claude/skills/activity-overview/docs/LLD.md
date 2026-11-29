@@ -258,7 +258,13 @@ sequenceDiagram
   - `depth1-fallback` — `--shallow-since` selected no commits (git: "no commits selected for
     shallow requests", a quiet repo): the clone/fetch is retried with `--depth=1` so HEAD exists
     for IaC edges / CODEOWNERS / the structural scan; the three git walks are skipped (empty).
-    Any other clone/fetch error still raises.
+    Any other clone/fetch error still raises. The second message that takes this path ("error
+    processing shallow info", what git 2.54 / 2.55 print against a hosted remote) is a generic
+    one, so after the fallback `depth1_fallback_problem` reads the tip's committer date: a tip
+    two days or more past the bound (git reads the date-only bound at the current time of day,
+    hence the slack) means the branch is not quiet, and the gather exits with an error instead
+    of walking nothing. `validate.py` (`meta_integrity`) also fails a stored `depth1-fallback`
+    window that holds a pull request merged into the walked branch in the window.
   - `none` — `--no-clone` and no clone on disk: nothing is created; the walks are empty.
   A non-empty dir that is not a git clone, or is a clone of another remote, raises and is left
   untouched.

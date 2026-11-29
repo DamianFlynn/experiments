@@ -1289,6 +1289,16 @@ Strictness (issue #89). Besides the checks above:
     taxonomy's `source`, a CODEOWNERS rule list, CI `{workflow: {total, …}}`),
     so swapped refs fail; `clone_sha:` is a commit sha; `fold_context:` has
     the writer's shape.
+  - a window whose `clone:` says `depth1-fallback` (the walked branch had no
+    commit since the clone bound, so the commit walks were skipped) holds no
+    pull request merged into that branch inside the window (`merged_at` in
+    the window, `base` equal to the window's stored base branch; with no
+    stored base branch, or no `base` on the record, every merged pull request
+    counts). One that does is an ERROR naming the pull requests: the fallback
+    was taken for a reason other than a quiet branch and the window's commits
+    are missing. Gather itself refuses such a clone (the tip's committer date
+    against the bound); this catches a store written before that check or by
+    a remote whose tip date does not show it.
 
   Outside a store-only audit: a fact value rewritten together with its key
   and ref, and a plausible `branches:` / `ref_date:` / `clone:` value (a
