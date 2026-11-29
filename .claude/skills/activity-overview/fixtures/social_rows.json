@@ -1,0 +1,414 @@
+[
+ {
+  "post_id": "story:Azure/bicep-registry-modules:train-issue-7345",
+  "kind": "story",
+  "story": "train-issue-7345",
+  "group": "landed",
+  "title": "[AVM Module Issue]: avm.res.insights.scheduled-query-rule missing kind SimpleLogAlert",
+  "url": "https://github.com/Azure/bicep-registry-modules/issues/7345",
+  "repo": null,
+  "day": "2026-10-21",
+  "trigger": "published",
+  "must_state": {
+   "merged_on": "2026-10-21",
+   "breaking": null,
+   "released": [
+    {
+     "module": "avm/res/insights/scheduled-query-rule",
+     "version": "0.6.1",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/avm/res/insights/scheduled-query-rule/0.6.1",
+     "registry": "br/public:avm/res/insights/scheduled-query-rule:0.6.1",
+     "date": "2026-10-21T13:44:52Z"
+    }
+   ],
+   "modules": [
+    {
+     "area": "avm/res/insights/scheduled-query-rule",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/82950838e7cefc9a32e813055fbf407ea5819e15/avm/res/insights/scheduled-query-rule",
+     "info": {
+      "display_name": "Scheduled Query Rule",
+      "description": "AVM Resource Module for Scheduled Query Rule",
+      "resource_type": "Microsoft.Insights/scheduledQueryRules",
+      "lifecycle": "live"
+     }
+    }
+   ],
+   "prs": [
+    {
+     "number": 7346,
+     "url": "https://github.com/Azure/bicep-registry-modules/pull/7346",
+     "state": "merged",
+     "review_state": "approved"
+    }
+   ],
+   "people": [
+    {
+     "login": "person-b",
+     "name": "Person B",
+     "affiliation": "community"
+    }
+   ]
+  }
+ },
+ {
+  "post_id": "story:Azure/bicep-registry-modules:train-pr-7439",
+  "kind": "story",
+  "story": "train-pr-7439",
+  "group": "landed",
+  "title": "feat(avm/res/hybrid-container-service/provisioned-cluster-instance): update referenced module and API versions",
+  "url": "https://github.com/Azure/bicep-registry-modules/pull/7439",
+  "repo": null,
+  "day": "2026-10-04",
+  "trigger": "merged_not_published",
+  "must_state": {
+   "merged_on": "2026-10-01",
+   "breaking": null,
+   "release": "merged, not yet published",
+   "declared": [
+    {
+     "module": "avm/res/hybrid-container-service/provisioned-cluster-instance",
+     "version": "0.3.0",
+     "status": "declared_not_published"
+    }
+   ],
+   "held_from": "2026-10-01",
+   "modules": [
+    {
+     "area": "avm/res/hybrid-container-service/provisioned-cluster-instance",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/82950838e7cefc9a32e813055fbf407ea5819e15/avm/res/hybrid-container-service/provisioned-cluster-instance",
+     "info": {
+      "display_name": "Hybrid Container Service - Provisioned Cluster Instance",
+      "description": "AVM Resource Module for Hybrid Container Service - Provisioned Cluster Instance",
+      "resource_type": "Microsoft.HybridContainerService/provisionedClusterInstances",
+      "lifecycle": "live"
+     }
+    }
+   ],
+   "prs": [
+    {
+     "number": 7439,
+     "url": "https://github.com/Azure/bicep-registry-modules/pull/7439",
+     "state": "merged",
+     "review_state": "approved"
+    }
+   ],
+   "people": [
+    {
+     "login": "person-x",
+     "affiliation": "unknown"
+    }
+   ]
+  }
+ },
+ {
+  "post_id": "story:Azure/bicep-registry-modules:train-pr-7560",
+  "kind": "story",
+  "story": "train-pr-7560",
+  "group": "in_flight",
+  "title": "feat: New module `avm/res/azure-stack-hci/gallery-image`",
+  "url": "https://github.com/Azure/bicep-registry-modules/pull/7560",
+  "repo": null,
+  "day": "2026-10-23",
+  "trigger": "new_module_proposed",
+  "must_state": {
+   "module": "avm/res/azure-stack-hci/gallery-image",
+   "info": {
+    "description": "This module imports a prepared customer-provided OS image into Azure Local. It does not build, harden, or patch the source image.",
+    "display_name": "Azure Local Gallery Image",
+    "resource_type": "Microsoft.AzureStackHCI/galleryImages"
+   },
+   "state": "proposed in an open pull request, not published",
+   "modules": [
+    {
+     "area": "avm/res/azure-stack-hci/gallery-image",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/main/avm/res/azure-stack-hci/gallery-image",
+     "info": {
+      "display_name": "Azure Local Gallery Image",
+      "description": "This module imports a prepared customer-provided OS image into Azure Local. It does not build, harden, or patch the source image.",
+      "resource_type": "Microsoft.AzureStackHCI/galleryImages",
+      "lifecycle": "proposed"
+     }
+    }
+   ],
+   "prs": [
+    {
+     "number": 7560,
+     "url": "https://github.com/Azure/bicep-registry-modules/pull/7560",
+     "state": "open",
+     "review_state": "none"
+    }
+   ],
+   "people": [
+    {
+     "login": "person-x",
+     "affiliation": "unknown"
+    }
+   ]
+  }
+ },
+ {
+  "post_id": "story:Azure/bicep-registry-modules:train-pr-7528",
+  "kind": "story",
+  "story": "train-pr-7528",
+  "group": "stalled",
+  "title": "fix: sql server review findings",
+  "url": "https://github.com/Azure/bicep-registry-modules/pull/7528",
+  "repo": null,
+  "day": "2026-10-12",
+  "trigger": "breaking_declared_open",
+  "must_state": {
+   "pr": 7528,
+   "changelog": "avm/res/sql/server/CHANGELOG.md",
+   "items": [
+    "Removed `1.0` and `1.1` from the allowed values of `minimalTlsVersion`, as TLS 1.0 and 1.1 are retired for Azure SQL Database",
+    "The `publicNetworkAccess` parameter is now nullable and no longer accepts an empty string (`''`). Omit the parameter instead",
+    "The deployment now fails if neither `administratorLogin` nor `administrators` is provided",
+    "The deployment now fails if more than one user-assigned identity is provided without a `primaryUserAssignedIdentityResourceId`",
+    "Removed the ignored `enableTelemetry` property from all child resource types (e.g., `databases`, `elasticPools`, `firewallRules`, `auditSettings`)",
+    "The `timeBasedImmutabilityMode` of the database long-term backup retention policy now defaults to `Unlocked` (instead of `Locked`) if time-based immutability is enabled"
+   ],
+   "state": "declared breaking in an open pull request, not merged",
+   "modules": [
+    {
+     "area": "avm/res/sql/server",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/82950838e7cefc9a32e813055fbf407ea5819e15/avm/res/sql/server",
+     "info": {
+      "display_name": "Azure SQL Server",
+      "description": "AVM Resource Module for Azure SQL Server",
+      "resource_type": "Microsoft.Sql/servers",
+      "lifecycle": "live"
+     }
+    }
+   ],
+   "prs": [
+    {
+     "number": 7528,
+     "url": "https://github.com/Azure/bicep-registry-modules/pull/7528",
+     "state": "open",
+     "review_state": "requested"
+    }
+   ],
+   "people": [
+    {
+     "login": "person-a",
+     "name": "Person A",
+     "affiliation": "maintainer_org"
+    }
+   ]
+  }
+ },
+ {
+  "post_id": "deprecated:Azure/bicep-registry-modules:avm/res/dev-test-lab/lab/secret:2026-10-03",
+  "kind": "module_event",
+  "day": "2026-10-03",
+  "trigger": "deprecated",
+  "repo": null,
+  "must_state": {
+   "module": "avm/res/dev-test-lab/lab/secret",
+   "module_url": "https://github.com/Azure/bicep-registry-modules/tree/main/avm/res/dev-test-lab/lab/secret",
+   "info": {
+    "lifecycle": "deprecated"
+   },
+   "people": [
+    "Person D"
+   ],
+   "people_unnamed": 0,
+   "source": {
+    "sha": "574f7d7184a2541e5eb6e7ea3c3e5b80ab19488a",
+    "type": "commit",
+    "url": "https://github.com/Azure/bicep-registry-modules/commit/574f7d7184a2541e5eb6e7ea3c3e5b80ab19488a"
+   },
+   "via": "DEPRECATED.md",
+   "marker_text": "⚠️THIS MODULE IS DEPRECATED.⚠️\n- It will no longer receive any updates.\n- If the underlying Azure service is not deprecated/retired, this module may still be used as is (references to any existing versions will keep working), but it is not recommended for new deployments.\n- It is recommended to migrate to a replacement/alternative version of the module, if available.",
+   "replacement": null
+  }
+ },
+ {
+  "post_id": "owner_added:Azure/bicep-registry-modules:avm/res/network/network-security-group:2026-10-06",
+  "kind": "module_event",
+  "day": "2026-10-06",
+  "trigger": "owner_added",
+  "repo": null,
+  "must_state": {
+   "module": "avm/res/network/network-security-group",
+   "module_url": "https://github.com/Azure/bicep-registry-modules/tree/82950838e7cefc9a32e813055fbf407ea5819e15/avm/res/network/network-security-group",
+   "info": {
+    "display_name": "Network Security Group",
+    "description": "AVM Resource Module for Network Security Group",
+    "resource_type": "Microsoft.Network/networkSecurityGroups",
+    "lifecycle": "live"
+   },
+   "people": [
+    "Person A"
+   ],
+   "people_unnamed": 0,
+   "source": {
+    "sha": "0d3c275347434e9755ad33904a4a416282554f9b",
+    "type": "commit",
+    "url": "https://github.com/Azure/bicep-registry-modules/commit/0d3c275347434e9755ad33904a4a416282554f9b"
+   },
+   "via": "metadata.json",
+   "marker_text": null
+  }
+ },
+ {
+  "post_id": "weekly:Azure/bicep-registry-modules:2026-W40",
+  "kind": "weekly",
+  "trigger": "weekly_engineered",
+  "day": "2026-10-04",
+  "repo": null,
+  "must_state": {
+   "week": "2026-W40",
+   "covers_from": "2026-10-01",
+   "covers_to": "2026-10-04",
+   "themes": [
+    {
+     "theme": "pipeline_utilities",
+     "title_hint": "Shared pipeline utilities",
+     "merged": [
+      7436,
+      7438,
+      7443,
+      7445,
+      7446,
+      7451,
+      7455,
+      7456,
+      7457
+     ],
+     "opened": [
+      7436,
+      7437,
+      7438,
+      7443,
+      7445,
+      7446,
+      7451,
+      7455,
+      7456,
+      7457
+     ]
+    },
+    {
+     "theme": "ci_workflows",
+     "title_hint": "CI workflows",
+     "merged": [
+      7447,
+      7453
+     ],
+     "opened": [
+      7447,
+      7453
+     ]
+    },
+    {
+     "theme": "docs_generation",
+     "title_hint": "README and docs generation",
+     "merged": [
+      7430,
+      7454
+     ],
+     "opened": [
+      7454
+     ]
+    },
+    {
+     "theme": "test_environment",
+     "title_hint": "Test fixtures and test environment",
+     "merged": [],
+     "opened": [
+      7449,
+      7452,
+      7458
+     ]
+    }
+   ],
+   "closures_not_posted": []
+  }
+ },
+ {
+  "post_id": "story:Azure/bicep-registry-modules:train-issue-7342",
+  "kind": "story",
+  "story": "train-issue-7342",
+  "group": "landed",
+  "title": "[AVM Module Issue]:",
+  "url": "https://github.com/Azure/bicep-registry-modules/issues/7342",
+  "repo": null,
+  "day": "2026-10-14",
+  "trigger": "published",
+  "must_state": {
+   "merged_on": "2026-10-14",
+   "breaking": "declared",
+   "released": [
+    {
+     "module": "avm/res/data-factory/factory",
+     "version": "0.13.0",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/avm/res/data-factory/factory/0.13.0",
+     "registry": "br/public:avm/res/data-factory/factory:0.13.0",
+     "date": "2026-10-14T16:38:30Z"
+    },
+    {
+     "module": "avm/res/data-factory/factory/integration-runtime",
+     "version": "0.1.2",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/avm/res/data-factory/factory/integration-runtime/0.1.2",
+     "registry": "br/public:avm/res/data-factory/factory/integration-runtime:0.1.2",
+     "date": "2026-10-14T16:38:30Z"
+    },
+    {
+     "module": "avm/res/data-factory/factory/linked-service",
+     "version": "0.1.2",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/avm/res/data-factory/factory/linked-service/0.1.2",
+     "registry": "br/public:avm/res/data-factory/factory/linked-service:0.1.2",
+     "date": "2026-10-14T16:38:30Z"
+    },
+    {
+     "module": "avm/res/data-factory/factory/managed-virtual-network",
+     "version": "0.1.2",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/avm/res/data-factory/factory/managed-virtual-network/0.1.2",
+     "registry": "br/public:avm/res/data-factory/factory/managed-virtual-network:0.1.2",
+     "date": "2026-10-14T16:38:30Z"
+    },
+    {
+     "module": "avm/res/data-factory/factory/managed-virtual-network/managed-private-endpoint",
+     "version": "0.1.2",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/avm/res/data-factory/factory/managed-virtual-network/managed-private-endpoint/0.1.2",
+     "registry": "br/public:avm/res/data-factory/factory/managed-virtual-network/managed-private-endpoint:0.1.2",
+     "date": "2026-10-14T16:38:30Z"
+    }
+   ],
+   "modules": [
+    {
+     "area": "avm/res/data-factory/factory",
+     "url": "https://github.com/Azure/bicep-registry-modules/tree/82950838e7cefc9a32e813055fbf407ea5819e15/avm/res/data-factory/factory",
+     "info": {
+      "display_name": "Data Factory",
+      "description": "AVM Resource Module for Data Factory",
+      "resource_type": "Microsoft.DataFactory/factories",
+      "lifecycle": "live"
+     }
+    }
+   ],
+   "prs": [
+    {
+     "number": 7360,
+     "url": "https://github.com/Azure/bicep-registry-modules/pull/7360",
+     "state": "merged",
+     "review_state": "approved"
+    },
+    {
+     "number": 7501,
+     "url": "https://github.com/Azure/bicep-registry-modules/pull/7501",
+     "state": "merged",
+     "review_state": "approved"
+    }
+   ],
+   "people": [
+    {
+     "login": "person-c",
+     "name": "Person C",
+     "affiliation": "unknown"
+    }
+   ]
+  }
+ }
+]

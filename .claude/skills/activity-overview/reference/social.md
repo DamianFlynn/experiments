@@ -197,6 +197,13 @@ earlier file is missing from the new one. A voice
 pass that turns "not yet published" into "published" fails the record check even when no
 listed fact changed.
 
+## Nightly drafts
+
+`social_drafts.py` writes the day's posts as draft notes after the scheduled gather, with a
+fixed neutral sentence per kind of post, checked by the rules above
+(`docs/SCHEDULING.md` §13b). Those notes are the starting text for the owner and the voice
+pass; a post told in full is still written from the story's slice.
+
 ## What the posting step will need
 
 Per approved post: the `post_id`, the text per channel, the link (already in the text; X

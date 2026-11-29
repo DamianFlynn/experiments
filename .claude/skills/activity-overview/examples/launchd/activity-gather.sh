@@ -105,6 +105,14 @@ esac
 rc=0
 nice -n 10 "$PY" "$SKILL_DIR/schedule.py" run --streams "$STREAMS" "$@" || rc=$?
 unset GITHUB_TOKEN GH_TOKEN
+
+# After the gather, draft the social posts that became postable (one note per
+# post and channel, `status: draft`, for review; nothing is posted). It only
+# runs when the streams file has a `social.notes_dir` (docs/SCHEDULING.md 13b)
+# and never changes the gather's exit code. Set SOCIAL=0 to skip it.
+if [ "${SOCIAL:-1}" = "1" ] && "$PY" -c 'import json,sys; sys.exit(0 if (json.load(open(sys.argv[1])).get("social") or {}).get("notes_dir") else 1)' "$STREAMS" 2>/dev/null; then
+  "$PY" "$SKILL_DIR/social_drafts.py" --streams "$STREAMS" || echo "activity-gather: the social drafts step failed (exit $?)" >&2
+fi
 MSG="$("$PY" "$SKILL_DIR/schedule.py" token remind --streams "$STREAMS" 2>/dev/null || true)"
 if [ -n "$MSG" ]; then
   echo "activity-gather: $MSG" >&2
