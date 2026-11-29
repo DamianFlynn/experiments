@@ -314,6 +314,21 @@ class TestDraftStream(unittest.TestCase):
         newsletter.social_candidates([])["posts"].append(pending)
         self.assertEqual(self._run("2026-10-02", since="2026-10-01"), 0)   # all later
 
+    def test_noisy_kinds_are_not_drafted_unless_the_settings_ask(self):
+        for trig in ("closed_not_planned", "closed_after_post", "merged_no_release",
+                     "merged_release_unknown"):
+            self.assertIn(trig, sd.DEFAULTS["skip_kinds"])
+        noisy = {"post_id": "story:o/r:train-pr-7", "kind": "story", "day": "2026-10-10",
+                 "trigger": "merged_no_release", "title": "Fix x",
+                 "must_state": {"merged_on": "2026-10-10", "modules": [], "prs": [
+                     {"number": 7, "url": "https://github.com/o/r/pull/7", "state": "merged"}]}}
+        newsletter.social_candidates([])["posts"].append(noisy)
+        self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 2 * len(self.rows))
+        self.assertFalse([n for n in self._notes() if "train-pr-7" in n])
+        self.raw["social"]["skip_kinds"] = []
+        self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 2)
+        self.assertEqual(len([n for n in self._notes() if "train-pr-7" in n]), 2)
+
     def test_disabled_stream_and_no_settings_draft_nothing(self):
         self.raw["streams"][0]["social"] = {"enabled": False}
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 0)
