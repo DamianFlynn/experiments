@@ -413,7 +413,7 @@ runner:
    which must hold exactly one);
 4. asks for an installation token narrowed to **read** access: every permission the
    installation holds, requested at `read` (GitHub allows narrowing; it never grants
-   more than the app has);
+   more than the app has). An installation without permissions is asked for none;
 5. starts gather with that token in `GITHUB_TOKEN` (and no `GH_TOKEN`) for that one
    process.
 
@@ -427,8 +427,11 @@ gather invocation, never one per run.
    - *GitHub App name*: anything unique (at most 34 characters), e.g. `<you>-activity-reader`.
    - *Homepage URL*: your profile or any repository URL.
    - *Webhook*: clear **Active** (no webhook, no URL).
-   - *Permissions*: leave everything at **No access**. *Repository → Metadata:
-     Read-only* is set by GitHub on its own. The gather reads public repositories only.
+   - *Permissions*: leave everything at **No access**. The installation then holds no
+     permission at all (GitHub adds *Repository → Metadata: Read-only* only once another
+     repository permission is chosen), and the runner asks for none: a request for a
+     permission the installation does not hold is refused with a 422. The gather reads
+     public repositories only.
      Whether an installation token reads public repositories outside the installation is
      the open question `app-check` answers (step 5).
    - *Where can this GitHub App be installed?*: **Only on this account**.

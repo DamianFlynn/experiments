@@ -1546,7 +1546,7 @@ class FakeAppAPI:
                 self.issued.append(token)
                 return 201, {}, json.dumps({"token": token,
                                             "expires_at": "2026-11-20T03:00:00Z",
-                                            "permissions": body["permissions"]})
+                                            "permissions": (body or {}).get("permissions", {})})
             if self.inst_status != 200:
                 return self.inst_status, {}, json.dumps({"message": "Not Found"})
             return 200, {}, json.dumps(self.installs[0])
@@ -1778,6 +1778,17 @@ class TestAppMint(AppCase):
         self.assertEqual(claims["iss"], "Iv23testclient")
         self.assertEqual(claims["iat"], int(T("2026-11-20T02:00:00Z").timestamp()) - 60)
         self.assertNotIn("token", schedule.AppTokens.public(info))
+
+    def test_an_installation_without_permissions_is_asked_for_none(self):
+        # an app registered with every permission at "No access": the
+        # installation lists none, and asking for `metadata` is a 422
+        api = FakeAppAPI(installs=[{"id": 42, "app_id": 7, "account": {"login": "owner"},
+                                    "permissions": {}}])
+        info = self.tokens(api).mint()
+        post = [c for c in api.calls if c[0] == "POST"][0]
+        self.assertIsNone(post[3])
+        self.assertEqual(info["permissions"], {})
+        self.assertEqual(info["token"], APP_TOKEN_PREFIX + "0000")
 
     def test_configured_installation(self):
         api = FakeAppAPI()
