@@ -31,6 +31,7 @@ A story gets **one** post, at the first event a reader can act on. `trigger` say
 | `new_module_proposed` | an open PR whose own commits add a module's entry file (`new_module_proposed`, the tree's `proposed` lifecycle): the later of that commit's day and the opening of the PR that adds it (the tree's `proposed_modules[].prs`, not any open PR of the train) | the proposed module, that the PR is open (or proposed), and "not published" |
 | `breaking_declared_open` | an open PR whose own commits declare items under `### Breaking Changes` in a CHANGELOG (below): the later of that commit's day and the PR's opening | "breaking", that the PR is open (not merged) |
 | `owner_added` / `orphaned` / `deprecated` | a module event of `module_ownership` (one post per module and kind): the event's day; an `orphaned` signal that is only a label on a PR (no marker file in the module folder) is held `ORPHAN_LABEL_HOLD_DAYS` (7) and suppressed when the module gains an owner in that time | the module, the event in words ("owner", "orphaned", "deprecated"), a link to the event's source or the module; a deprecation states its replacement with its link when the record names one (`deprecated_modules[].replacement`, explicit text only), including the replacement's module link, else that no replacement is named; an `owner_added` post names each new owner with a display name (`must_state.people`); owners without one, or do_not_name, are only counted (`people_unnamed`) and the post says that the module has a new owner without naming them |
+| `release_published` | a release of the repository itself (a GitHub release, not a module version) published in the window, not a pre-release and not a patch (`v1.2.3` with a third number above zero that follows a release of the same `1.2` line among the view's releases; the first release of a line always posts): the day it was published. `post_id` `release:<owner/repo>:<tag>`; `must_state.notes` carries the release notes for the writer | the release (its tag or name), the word released / published, the release's link |
 | `closed_not_planned` | a user-facing request or change (a story of the `closed` group: an issue or a PR touching a module, not plumbing) closed as not planned or without merging: the day it closed | that it was closed, the reason as stated (`closing.state_reason`, a PR's `superseded_by` with its link) or "no reason is stated", and where its content landed when the record shows it (`content_landed_in`: "its commit is part of #N"; never "superseded" without `superseded_by`) |
 | `closed_after_post` | closing the loop: a story that already had a post is closed without merging or withdrawn (every PR of the train closed unmerged, none open or merged): the day it closed. The one exception to one post per story: `post_id` is the first post's id plus `:closed`, with `first_post_id` | as for `closed_not_planned` |
 
@@ -64,7 +65,11 @@ post per ISO week **per repository** ("what was engineered"), due on that week's
 view covers that day (never drafted from part of a week), covering every plumbing theme with a PR merged or opened that week, biggest first
 (`must_state.themes`, by merged then opened), plus the closures not posted
 (`closures_not_posted`, each in the week of its closing day): `post_id` `weekly:<repo>:<YYYY>-W<ww>`. A
-week with folded closures but no plumbing activity still gets its post. In a multi-repository
+week with folded closures but no plumbing activity still gets its post. The weekly post also
+carries the week's **merged work that has no post a follower needs**: the pull requests of
+stories whose own post is `merged_no_release` or `merged_release_unknown`, as one more row of
+`must_state.themes` (`theme: merged_work`), and the week's **patch releases** of the
+repository (`must_state.patch_releases`); either alone makes a week's post. In a multi-repository
 stream each member has its own weekly post, holding only that member's themes and closures;
 the members' posts are not merged into one. The LinkedIn form may use its
 full length; the X form names the one or two main things and links the repository or the main
