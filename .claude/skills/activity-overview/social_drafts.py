@@ -634,8 +634,11 @@ def render_note(row, channel, text, check, settings, stream, repo, today, now=No
               ("tags", list(settings["tags"]) + [stream["id"]]),
               ("created", today),
               ("channel", channel),
-              ("post_day", row["day"])]
-    at = publish_at(row["day"], channel, settings,
+              # the day the post goes out: the day it is drafted (the run is at
+              # night, the post goes out in that day's working hours). The day
+              # of the record stays in the slug, the title and `post_id`.
+              ("post_day", today)]
+    at = publish_at(today, channel, settings,
                     now or datetime.datetime.now(datetime.timezone.utc))
     if at:
         props.append(("publish_at", at))
