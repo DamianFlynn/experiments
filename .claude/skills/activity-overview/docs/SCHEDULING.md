@@ -948,15 +948,28 @@ starts; without it the first run drafts **yesterday only**, never a month of his
 2. takes the posts whose day is from the start day up to **yesterday** (UTC), not pending,
    and not drafted before (`<stream>/social/drafted.json`);
 3. writes each post's text for each channel, and checks them;
-4. writes one note per post and channel to
-   `<notes_dir>/<stream>-<YYYY-MM>/posts/social-<day>-<channel>-….md`, and an `index.md` for
-   that period (a blog piece at status `idea`) when there is none. An existing note is never
-   overwritten, so an edited draft is safe.
+4. writes one note per post and channel as its own bundle, directly under the notes folder:
+   `<notes_dir>/social-<day>-<channel>-…/index.md` (the folder's name is the note's
+   `slug`; there is no `posts/` folder and no bundle inside another), and an `index.md`
+   for that period under `<notes_dir>/<stream>-<YYYY-MM>/` (a blog piece at status `idea`)
+   when there is none. An existing note is never overwritten, so an edited draft is safe.
 
-**The note.** The body is the post text alone, so the posting step can take it as it
-stands. Everything else is a property: `type: draft-post`, `status: draft`, `channel`,
-`post_day`, `post_id` (the outline's id, the ledger key of `reference/social.md`),
-`post_kind`, `stream`, `repository`, `source_url`, `length`, and `check`:
+**The note.** The body is the post text alone and holds **no link**: the posting step
+adds the link from `source_url` (a reply on X, the first comment on LinkedIn). The text is
+written and checked with its link, then the link is taken out. An X body stays under 240
+characters; one that is longer fails the check. Everything else is a property:
+`type: draft-post` (never `content-piece`, and no `format`, so a publisher that selects
+blog pieces leaves it alone), `status: draft` (the only status this step writes),
+`channel`, `post_day`, `source_url` (always set; a weekly post's is its repository),
+`issue` (the period piece's folder name, a plain string), `post_id` (the outline's id,
+the ledger key of `reference/social.md`), `post_kind`, `stream`, `repository`, and
+`check`. `publish_at` is written only when the settings name a time
+(`"publish_time": "09:00"`, or one per channel as `{"x": "09:00", "default": "09:10"}`,
+with `"publish_tz": "Europe/Dublin"`) and that time on the post's day is still ahead: an
+instant with its offset written out. A post whose day has passed carries none.
+
+The period piece's body is one sentence ("The issue for this period is not written yet.")
+and names no drafts or folders, because it is public once the piece is published.
 
 | `check` | Meaning |
 |---|---|

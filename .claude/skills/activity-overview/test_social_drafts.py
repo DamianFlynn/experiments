@@ -50,7 +50,7 @@ class TestText(unittest.TestCase):
                                          facts=FACTS)
                     self.assertTrue(text)
                     if ch == "x":
-                        self.assertLessEqual(newsletter.x_length(text), newsletter.X_LIMIT)
+                        self.assertLessEqual(newsletter.x_length(text), sd.X_LIMIT)
                         self.assertNotIn("#Bicep", text)
                     else:
                         self.assertLessEqual(len(text), newsletter.LINKEDIN_LIMIT)
@@ -68,7 +68,7 @@ class TestText(unittest.TestCase):
 
     def test_many_releases_use_the_compact_form_on_x_and_keep_every_version(self):
         text = sd.draft_text(MANY, "x", REPO)
-        self.assertLessEqual(newsletter.x_length(text), newsletter.X_LIMIT)
+        self.assertLessEqual(newsletter.x_length(text), sd.X_LIMIT)
         for rel in MANY["must_state"]["released"]:
             self.assertIn(rel["version"], text)
         self.assertIn("Breaking change.", text)
@@ -138,7 +138,7 @@ class TestText(unittest.TestCase):
         row["must_state"]["released"] = [first] + [
             dict(first, module="avm/res/some/long-module-name-{}".format(i), version="1.0.{}".format(i))
             for i in range(60)]
-        for ch, size, limit in (("x", newsletter.x_length, newsletter.X_LIMIT),
+        for ch, size, limit in (("x", newsletter.x_length, sd.X_LIMIT),
                                 ("linkedin", len, newsletter.LINKEDIN_LIMIT)):
             text = sd.draft_text(row, ch, REPO)
             self.assertLessEqual(size(text), limit)
@@ -151,10 +151,10 @@ class TestText(unittest.TestCase):
         self.assertNotIn("#", plain)                      # none unless asked
         two = sd.draft_text(row, "x", REPO, ["Bicep", "Azure", "IaC"], 2)
         self.assertEqual(two, plain + " #Bicep #Azure")
-        self.assertLessEqual(newsletter.x_length(two), newsletter.X_LIMIT)
+        self.assertLessEqual(newsletter.x_length(two), sd.X_LIMIT)
         # a tag that would take the post over the limit is left out, and so are
         # the ones after it
-        room = newsletter.X_LIMIT - newsletter.x_length(plain)
+        room = sd.X_LIMIT - newsletter.x_length(plain)
         big = "B" * room                                  # " #" + big is over by 2
         self.assertEqual(sd.draft_text(row, "x", REPO, [big, "Azure"], 2), plain)
         self.assertEqual(sd.DEFAULTS["x_hashtags"], 2)
@@ -349,11 +349,12 @@ class TestWholeWeeks(unittest.TestCase):
             cfg, raw, stream, datetime.date(2026, 11, 2), log=lambda _m: None,
             build=lambda _c, _s, _store, lo, _hi: [(paths[lo.isoformat()[:7]], "o/r")])
         self.assertEqual(written, 2)
-        folder = os.path.join(notes, "s1-2026-11", "posts")      # the Sunday's month
-        names = sorted(os.listdir(folder))
+        names = sorted(n for n in os.listdir(notes) if n.startswith("social-"))
         self.assertEqual(len(names), 2)
-        with open(os.path.join(folder, [n for n in names if "linkedin" in n][0])) as fh:
+        with open(os.path.join(notes, [n for n in names if "linkedin" in n][0],
+                               "index.md")) as fh:
             note = fh.read()
+        self.assertIn("issue: s1-2026-11", note)               # the Sunday's month
         self.assertIn("26 October 2026 to 1 November 2026", note)
         for number in (1, 2, 3, 4):
             self.assertIn("(#{})".format(number), note)
@@ -399,26 +400,71 @@ class TestNote(unittest.TestCase):
         note = self._note(row)
         head, body = note.split("\n---\n\n", 1)
         self.assertEqual(body, "The text.\n")           # the body is the post alone
-        for line in ("type: 'draft-post'", "status: 'draft'", "owner: '[[me]]'",
-                     "visibility: 'shared'", "channel: 'x'", "stream: 'avm-bicep'",
+        for line in ("type: draft-post", "status: draft", "owner: '[[me]]'",
+                     "visibility: shared", "channel: x", "stream: avm-bicep",
                      "post_day: '{}'".format(row["day"]),
-                     "post_id: '{}'".format(row["post_id"]), "post_kind: 'published'",
-                     "check: 'passed'", "tags: ['social', 'avm-bicep']",
-                     "source_url: '{}'".format(row["must_state"]["released"][0]["url"])):
+                     "post_id: '{}'".format(row["post_id"]), "post_kind: published",
+                     "check: passed", "tags: [social, avm-bicep]",
+                     "source_url: '{}'".format(row["must_state"]["released"][0]["url"]),
+                     "issue: avm-bicep-{}".format(row["day"][:7])):
             self.assertIn(line, head)
-        self.assertRegex(head, r"(?m)^slug: '[a-z][a-z0-9-]+'$")
+        self.assertNotIn("length:", head)
+        self.assertNotIn("publish_at:", head)        # no time is set
+        self.assertNotIn("format:", head)
+        self.assertEqual(sd._yaml("draft-post"), "draft-post")
+        for odd in ("true", "No", "2026-10-07", "a/b", "[[me]]", "it's", ""):
+            self.assertTrue(sd._yaml(odd).startswith("'"), odd)
+        self.assertRegex(head, r"(?m)^slug: [a-z][a-z0-9-]+$")
+
+    def test_the_body_has_no_link_and_source_url_is_the_posts_link(self):
+        row = BY_TRIGGER["published"]
+        x = self._note(row, "It shipped. https://example.org/a #Bicep #Azure")
+        head, body = x.split("\n---\n\n", 1)
+        self.assertEqual(body, "It shipped. #Bicep #Azure\n")
+        self.assertIn("source_url: 'https://example.org/a'", head)
+        li = sd.render_note(row, "linkedin", "One.\n\nTwo.\n\nhttps://example.org/a\n\n#A #B #C",
+                            {"result": "passed", "problems": []}, self.SETTINGS, self.STREAM,
+                            REPO, "2026-10-07")
+        self.assertEqual(li.split("\n---\n\n", 1)[1], "One.\n\nTwo.\n\n#A #B #C\n")
+        self.assertEqual(sd.without_links("See https://e.org/x."),
+                         ("See.", ["https://e.org/x"]))
+
+    def test_a_weekly_post_points_at_its_repository(self):
+        note = self._note(WEEK, "The week.")
+        self.assertIn("source_url: 'https://github.com/{}'".format(REPO), note)
+
+    def test_publish_at_only_when_a_time_is_set_and_still_ahead(self):
+        row = BY_TRIGGER["published"]                 # its day is in October 2026
+        settings = dict(self.SETTINGS, publish_time="09:00", publish_tz="Europe/Dublin")
+        utc = datetime.timezone.utc
+
+        def note(now, **more):
+            return sd.render_note(row, "x", "T", {"result": "passed", "problems": []},
+                                  dict(settings, **more), self.STREAM, REPO, "2026-10-07",
+                                  now)
+        before = datetime.datetime(2026, 1, 1, tzinfo=utc)
+        # summer time on the post's day: the offset is written out
+        self.assertIn("publish_at: '{}T09:00:00+01:00'".format(row["day"]), note(before))
+        self.assertNotIn("publish_at:", note(datetime.datetime(2027, 1, 1, tzinfo=utc)))
+        self.assertIn("T09:10:00+01:00", note(before, publish_time={"x": "09:10"}))
+        winter = sd.publish_at("2026-12-02", "x", settings, before)
+        self.assertEqual(winter, "2026-12-02T09:00:00+00:00")
+
+    def test_an_x_body_must_stay_under_240_characters(self):
+        self.assertIsNone(sd.x_body_problem("a" * 239 + " https://example.org/a"))
+        self.assertIn("240", sd.x_body_problem("a" * 240 + " https://example.org/a"))
 
     def test_failed_check_lists_its_problems(self):
         note = self._note(BY_TRIGGER["published"], check={
             "result": "failed", "length": 300, "problems": ["too_long: it's 300"]})
-        self.assertIn("check: 'failed'", note)
+        self.assertIn("check: failed", note)
         self.assertIn("check_problems: ['too_long: it''s 300']", note)
 
     def test_unwritten_post_carries_its_facts(self):
         row = dict(BY_TRIGGER["published"], trigger="something_new")
         note = sd.render_note(row, "x", None, {"result": "not_written", "problems": []},
                               self.SETTINGS, self.STREAM, REPO, "2026-10-07")
-        self.assertIn("check: 'not_written'", note)
+        self.assertIn("check: not_written", note)
         self.assertIn("No text was written", note)
         self.assertIn('"released"', note)
 
@@ -498,9 +544,22 @@ class TestDraftStream(unittest.TestCase):
         self.assertEqual(self._run(today), expected)
         notes = self._notes()
         self.assertIn("s1-2026-10/index.md", notes)
-        self.assertEqual(len([n for n in notes if "/posts/" in n]), expected)
-        self.assertTrue(all(os.path.basename(n).startswith("social-" + day) for n in notes
-                            if "/posts/" in n))
+        # one bundle per post and channel, directly under the notes folder
+        bundles = [n for n in notes if n.startswith("social-")]
+        self.assertEqual(len(bundles), expected)
+        self.assertTrue(all(n.startswith("social-" + day) and n.endswith("/index.md")
+                            and n.count("/") == 1 for n in bundles))
+        self.assertFalse([n for n in notes if "/posts/" in n])
+        for n in bundles:
+            with open(os.path.join(self.notes, n)) as fh:
+                note = fh.read()
+            self.assertIn("slug: {}\n".format(os.path.dirname(n)), note)   # folder == slug
+            self.assertIn("issue: s1-2026-10", note)
+            self.assertNotIn("http", note.split("\n---\n\n", 1)[1])     # no link in the body
+        with open(os.path.join(self.notes, "s1-2026-10", "index.md")) as fh:
+            piece = fh.read()
+        self.assertTrue(piece.endswith("\n\nThe issue for this period is not written yet.\n"))
+        self.assertNotIn("posts/", piece)
 
     def test_since_reaches_back_and_a_second_run_writes_nothing(self):
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 2 * len(self.rows))
@@ -510,7 +569,7 @@ class TestDraftStream(unittest.TestCase):
 
     def test_an_edited_note_is_never_overwritten(self):
         self._run("2026-10-31", since="2026-10-01")
-        path = os.path.join(self.notes, [n for n in self._notes() if "/posts/" in n][0])
+        path = os.path.join(self.notes, [n for n in self._notes() if n.startswith("social-")][0])
         with open(path, "w") as fh:
             fh.write("edited by the owner\n")
         os.remove(os.path.join(self.ws, "s1", "social", "drafted.json"))   # state lost
@@ -609,7 +668,7 @@ class TestWriter(unittest.TestCase):
                       brief)
         # room left for the hashtags added afterwards: " #Bicep" on X, both on LinkedIn
         self.assertIn("at most {} characters, counting every link".format(
-            newsletter.X_LIMIT - 7), brief)
+            sd.X_LIMIT - 7), brief)
         self.assertIn("at most {} characters, then the link".format(
             newsletter.LINKEDIN_LIMIT - len("\n\n#Bicep #Azure")), brief)
         self.assertIn("[x]\nAX", brief)
@@ -718,9 +777,10 @@ class TestDraftStreamWithWriter(TestDraftStream):
         self._run("2026-10-31", since="2026-10-01")
         self.assertEqual(len(self.calls), len(self.rows))          # one brief per post
         note = self._note("train-issue-7345", "linkedin")
-        self.assertIn("written_by: 'writer'", note)
+        self.assertIn("written_by: writer", note)
         self.assertIn("WRITTEN linkedin story:Azure/bicep-registry-modules:train-issue-7345"
                       "\n\n#Bicep\n", note)
+        self.assertNotIn("length:", note)
 
     def test_a_failing_post_is_asked_for_again_then_falls_back(self):
         pid = BY_TRIGGER["published"]["post_id"]
@@ -730,17 +790,17 @@ class TestDraftStreamWithWriter(TestDraftStream):
         self.assertIn("FAILED THE CHECK", self.calls[-1])
         self.assertIn("- x post: too_long", self.calls[-1])
         x = self._note("train-issue-7345", "x")
-        self.assertIn("written_by: 'assembled'", x)
+        self.assertIn("written_by: assembled", x)
         self.assertIn("writer_problems: ['x post: too_long", x)
         self.assertIn("Published: version", x)                     # the assembled text
-        self.assertIn("check: 'passed'", x)
-        self.assertIn("written_by: 'writer'", self._note("train-issue-7345", "linkedin"))
+        self.assertIn("check: passed", x)
+        self.assertIn("written_by: writer", self._note("train-issue-7345", "linkedin"))
 
     def test_a_writer_that_prints_nothing_leaves_the_assembled_text(self):
         with mock.patch.object(sd, "run_writer", lambda *a, **k: None):
             self._run("2026-10-31", since="2026-10-01")
         note = self._note("train-issue-7345", "x")
-        self.assertIn("written_by: 'assembled'", note)
+        self.assertIn("written_by: assembled", note)
         self.assertIn("the x post is missing from the output", note)
 
     def test_dry_run_does_not_call_the_writer(self):
