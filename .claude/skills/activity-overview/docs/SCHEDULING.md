@@ -960,13 +960,15 @@ written and checked with its link, then the link is taken out. An X body stays u
 characters; one that is longer fails the check. Everything else is a property:
 `type: draft-post` (never `content-piece`, and no `format`, so a publisher that selects
 blog pieces leaves it alone), `status: draft` (the only status this step writes),
-`channel`, `post_day`, `source_url` (always set; a weekly post's is its repository),
+`channel`, `post_day` (the day the post goes out: the day of the run that drafted it,
+not the day of the record, which stays in the slug and the title), `source_url` (always
+set; a weekly post's is its repository),
 `issue` (the period piece's folder name, a plain string), `post_id` (the outline's id,
 the ledger key of `reference/social.md`), `post_kind`, `stream`, `repository`, and
 `check`. `publish_at` is written only when the settings name a time
 (`"publish_time": "09:00"`, or one per channel as `{"x": "09:00", "default": "09:10"}`,
-with `"publish_tz": "Europe/Dublin"`) and that time on the post's day is still ahead: an
-instant with its offset written out. A post whose day has passed carries none.
+with `"publish_tz": "Europe/Dublin"`) and that time on `post_day` is still ahead: an
+instant with its offset written out. A run after that time writes none.
 
 The period piece's body is one sentence ("The issue for this period is not written yet.")
 and names no drafts or folders, because it is public once the piece is published.

@@ -402,7 +402,7 @@ class TestNote(unittest.TestCase):
         self.assertEqual(body, "The text.\n")           # the body is the post alone
         for line in ("type: draft-post", "status: draft", "owner: '[[me]]'",
                      "visibility: shared", "channel: x", "stream: avm-bicep",
-                     "post_day: '{}'".format(row["day"]),
+                     "post_day: '2026-10-07'",        # the day of the run, not the record's
                      "post_id: '{}'".format(row["post_id"]), "post_kind: published",
                      "check: passed", "tags: [social, avm-bicep]",
                      "source_url: '{}'".format(row["must_state"]["released"][0]["url"]),
@@ -434,21 +434,23 @@ class TestNote(unittest.TestCase):
         self.assertIn("source_url: 'https://github.com/{}'".format(REPO), note)
 
     def test_publish_at_only_when_a_time_is_set_and_still_ahead(self):
-        row = BY_TRIGGER["published"]                 # its day is in October 2026
+        row = BY_TRIGGER["published"]
         settings = dict(self.SETTINGS, publish_time="09:00", publish_tz="Europe/Dublin")
         utc = datetime.timezone.utc
 
-        def note(now, **more):
+        def note(now, today="2026-10-07", **more):
             return sd.render_note(row, "x", "T", {"result": "passed", "problems": []},
-                                  dict(settings, **more), self.STREAM, REPO, "2026-10-07",
-                                  now)
-        before = datetime.datetime(2026, 1, 1, tzinfo=utc)
-        # summer time on the post's day: the offset is written out
-        self.assertIn("publish_at: '{}T09:00:00+01:00'".format(row["day"]), note(before))
-        self.assertNotIn("publish_at:", note(datetime.datetime(2027, 1, 1, tzinfo=utc)))
-        self.assertIn("T09:10:00+01:00", note(before, publish_time={"x": "09:10"}))
-        winter = sd.publish_at("2026-12-02", "x", settings, before)
-        self.assertEqual(winter, "2026-12-02T09:00:00+00:00")
+                                  dict(settings, **more), self.STREAM, REPO, today, now)
+        night = datetime.datetime(2026, 10, 7, 2, 40, tzinfo=utc)       # the nightly run
+        # the post goes out on the day it is drafted; summer time: the offset is written
+        self.assertIn("post_day: '2026-10-07'", note(night))
+        self.assertIn("publish_at: '2026-10-07T09:00:00+01:00'", note(night))
+        self.assertNotIn("publish_at:", note(datetime.datetime(2026, 10, 7, 12, tzinfo=utc)))
+        self.assertIn("T09:10:00+01:00", note(night, publish_time={"x": "09:10"}))
+        winter = note(datetime.datetime(2026, 12, 2, 2, 40, tzinfo=utc), today="2026-12-02")
+        self.assertIn("publish_at: '2026-12-02T09:00:00+00:00'", winter)
+        # the record's day stays in the slug
+        self.assertIn("slug: social-{}-x-".format(row["day"]), winter)
 
     def test_an_x_body_must_stay_under_240_characters(self):
         self.assertIsNone(sd.x_body_problem("a" * 239 + " https://example.org/a"))
