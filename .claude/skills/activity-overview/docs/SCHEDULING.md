@@ -972,6 +972,12 @@ quotes the declared items; the weekly post names the pull requests people merged
 (one on X, up to eight on LinkedIn, then those opened). A text that cannot be quoted as it
 stands (it holds a double quote) is left out.
 
+**Repositories that publish no module versions** (a language, a landing zone) are told by
+two kinds of post: one per release of the repository (`release_published`; pre-releases and
+patch releases that follow a release of the same line have none), written from the release notes when a writer is set; and the
+weekly post, which names the week's merged work by title and its patch releases, since the
+single-merge posts are in `skip_kinds`.
+
 **Posts with nothing to tell get no note.** A week in which no person merged anything
 (only automation's dependency updates, or only opened work) has no weekly post. An
 ownership change on a pattern (`*`) is not a module and has no post.

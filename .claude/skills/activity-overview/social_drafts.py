@@ -258,6 +258,11 @@ def _draft_text(row, channel, repo, hashtags, compact, facts):
                 parts = nxt
             body = "Published: " + ", ".join(parts) + "." + more
         return body + tail
+    if trig == "release_published" and (ms.get("release") or {}).get("url") and repo:
+        rel = ms["release"]
+        body = "Version {} of {} was released on {}.".format(
+            rel["tag"], repo, long_date(rel["date"]))
+        return body + _tail(channel, rel["url"], hashtags)
     if trig in ("merged_not_published", "merged_release_unknown", "merged_no_release") \
             and pr and ms.get("merged_on") and (what or row.get("title")):
         if what:
@@ -345,12 +350,20 @@ def _draft_text(row, channel, repo, hashtags, compact, facts):
         most = 1 if channel == "x" else 8
         body = "Engineering work in {}, {}.".format(repo, span)
         told = body
-        if not merged:
-            return None        # nothing a person merged that week: no post
-        told = _add_while_fits(told, " Merged: ", merged, tail, channel, most, "; ")
-        if told == body:
-            return None        # not even one title fits
-        told += "."
+        patches = [r_["tag"] for r_ in ms.get("patch_releases") or [] if r_.get("tag")]
+        if not merged and not patches:
+            return None        # nothing a person merged or released that week: no post
+        if merged:
+            told = _add_while_fits(told, " Merged: ", merged, tail, channel, most, "; ")
+            if told == body and not patches:
+                return None    # not even one title fits
+            told += "." if told != body else ""
+        if patches:
+            more = _add_while_fits(told, " Patch releases: ", patches, tail, channel,
+                                   len(patches), ", ")
+            told = more + "." if more != told else told
+            if told == body:
+                return None
         if opened and channel != "x":
             more = _add_while_fits(told, " Opened: ", opened, tail, channel, most, "; ")
             told = more + "." if more != told else told
@@ -542,7 +555,7 @@ def note_slug(row, channel):
 def post_title(row, channel, stream_title):
     ms = row.get("must_state") or {}
     area = (_first_module(ms).get("area") or ms.get("module") or ms.get("week")
-            or row.get("story") or "")
+            or (ms.get("release") or {}).get("tag") or row.get("story") or "")
     return "{}: {} {} ({}, {})".format(stream_title, row["trigger"].replace("_", " "), area,
                                        CHANNEL_TITLE.get(channel, channel), row["day"]).replace("  ", " ")
 
@@ -551,7 +564,8 @@ def render_note(row, channel, text, check, settings, stream, repo, today):
     """The Markdown of one draft note. The body is the post text alone, so the
     posting step can take it as it stands; everything else is a property."""
     ms = row.get("must_state") or {}
-    link = (ms.get("released") or [{}])[0].get("url") or _pr(ms).get("url") \
+    link = (ms.get("released") or [{}])[0].get("url") \
+        or (ms.get("release") or {}).get("url") or _pr(ms).get("url") \
         or ms.get("module_url") or row.get("url")
     props = [("type", "draft-post"),
              ("title", post_title(row, channel, stream["title"])),
@@ -740,7 +754,8 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
                 for row in todo:
                     repo = row.get("repo") or default_repo
                     ms = row.get("must_state") or {}
-                    link = (ms.get("released") or [{}])[0].get("url") or _pr(ms).get("url") \
+                    link = (ms.get("released") or [{}])[0].get("url") \
+                        or (ms.get("release") or {}).get("url") or _pr(ms).get("url") \
                         or ms.get("module_url") or (ms.get("item") or {}).get("url") \
                         or ("https://github.com/{}".format(repo) if repo else row.get("url"))
                     brief = writer_brief(

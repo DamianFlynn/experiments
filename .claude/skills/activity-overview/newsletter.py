@@ -2972,6 +2972,10 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
     # must be a module, child, code area or path the repository's changelogs name
     named_mods, bad_mods = [], []
     bad_versions, bad_items, worded = [], [], []
+    # the repositories' own release tags (v1.2.0 -> 1.2.0): versions the record holds
+    release_versions = {m.group(1) for v_ in views for rel in v_.get("releases") or []
+                        for m in _VERSION_RE.finditer(" {} ".format(
+                            rel.get("tag_name") or rel.get("name") or ""))}
     roots = {}
     for v in views:
         for m in (v.get("module_changes") or {}).get("modules") or []:
@@ -3020,6 +3024,8 @@ def check_newsletter(views, text, slices=None, registry_names=None, cadence=None
                 attached = None    # a module the window holds no versions of
             if re.search(r"(?<![\w.])v?" + re.escape(ver) + r"(?![\w]|\.\d)", cited_text):
                 continue           # the version as a linked item states it
+            if ver in release_versions:
+                continue           # a release of the repository itself
             if attached is not None:
                 pool = [repo] if repo is not None else \
                     [sl for sl in slugs if attached in own_versions.get(sl, {})
@@ -4393,10 +4399,58 @@ def social_candidates(views, hold_days=SOCIAL_HOLD_DAYS, automation=()):
                                                  v, replacements[e["module"]].get("module"))[0])
                                              if replacements.get(e["module"]) else None)}
                                             if e["kind"] == "deprecated" else {})}})
+        # the repository's own releases (GitHub releases, not module versions):
+        # one post per release that is not a pre-release and not a patch; a patch
+        # release is named in its week's post instead. A patch is a release with
+        # a third number above zero that FOLLOWS a release of the same line
+        # (major.minor) among the view's releases: a project whose every release
+        # is numbered x.y.z still gets its post for the first of each line.
+        patches, lines_seen = {}, set()
+        for rel in sorted(v.get("releases") or [],
+                          key=lambda x: str(x.get("published_at") or "")):
+            tag, when = rel.get("tag_name") or rel.get("name"), rel.get("published_at")
+            if not tag or not when or rel.get("prerelease"):
+                continue
+            line = _release_line(tag)
+            follows = line is not None and line in lines_seen
+            if line is not None:
+                lines_seen.add(line)
+            if not _in_period(when, period):
+                continue
+            item = {"name": rel.get("name") or tag, "tag": tag, "url": rel.get("url"),
+                    "date": _day(when)}
+            if follows and _is_patch_release(tag):
+                y, w, _ = datetime.date.fromisoformat(_day(when)).isocalendar()
+                patches.setdefault((y, w), []).append(item)
+                continue
+            posts.append({"post_id": "release:{}:{}".format(sl, tag), "kind": "release",
+                          "trigger": "release_published", "day": _day(when),
+                          "repo": sl if multi else None, "title": item["name"],
+                          "url": rel.get("url"),
+                          "must_state": {"release": item, "notes": rel.get("notes"),
+                                         "notes_truncated": bool(
+                                             rel.get("notes_truncated_from"))}})
         # plumbing: ONE weekly post per week, due on the week's Sunday (pending
         # until the coverage reaches it), covering every theme with activity
-        # that week, biggest first
+        # that week, biggest first; and with it the week's merged work that has
+        # no post of its own a follower would want (merged with no version
+        # change, or with release status not known) and the week's patch releases
         weeks = {}
+        for post in posts:
+            if post.get("kind") != "story" or post["post_id"].split(":")[1] != sl or \
+                    post["trigger"] not in ("merged_no_release", "merged_release_unknown"):
+                continue
+            for p in post["must_state"].get("prs") or []:
+                pr = prs.get(p.get("number")) or {}
+                if pr.get("merged") and pr.get("merged_at") and \
+                        _in_period(pr["merged_at"], period):
+                    y, w, _ = datetime.date.fromisoformat(
+                        _day(pr["merged_at"])).isocalendar()
+                    weeks.setdefault((y, w), {}).setdefault(MERGED_WORK_THEME, {
+                        "theme": MERGED_WORK_THEME, "title_hint": "Merged work",
+                        "merged": set(), "opened": set()})["merged"].add(p["number"])
+        for key in patches:
+            weeks.setdefault(key, {})
         for th in sec["plumbing"].get("themes") or []:
             if multi and th.get("repo") != sl:
                 continue
@@ -4426,7 +4480,7 @@ def social_candidates(views, hold_days=SOCIAL_HOLD_DAYS, automation=()):
             folded = [x for x in mine if x.get("day") and x.get("exclusion") !=
                       "orphan_label_then_owner" and
                       datetime.date.fromisoformat(x["day"]).isocalendar()[:2] == (y, w)]
-            if not rows and not folded:
+            if not rows and not folded and not patches.get((y, w)):
                 continue
             weekly.append({"post_id": "weekly:{}:{}-W{:02d}".format(sl, y, w),
                            "kind": "weekly", "trigger": "weekly_engineered", "day": day,
@@ -4440,10 +4494,30 @@ def social_candidates(views, hold_days=SOCIAL_HOLD_DAYS, automation=()):
                                                "themes": [dict(t, merged=sorted(t["merged"]),
                                                                opened=sorted(t["opened"]))
                                                           for t in rows],
-                                               "closures_not_posted": folded},
+                                               "closures_not_posted": folded,
+                                               "patch_releases": sorted(
+                                                   patches.get((y, w)) or [],
+                                                   key=lambda x: (x["date"], x["tag"]))},
                                               **({"pending": week_pending} if week_pending
                                                  else {}))})
     return {"posts": posts + loops, "weekly": weekly, "excluded": excluded}
+
+
+MERGED_WORK_THEME = "merged_work"     # the weekly post's row for non-plumbing merges
+
+
+def _is_patch_release(tag):
+    """True for `v1.2.3` with a third number above zero (and for a fourth
+    number); `v1.2.0`, `v2.0`, a date or a name is not a patch."""
+    m = re.match(r"^[^\d]*(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$", str(tag).strip())
+    return bool(m and (int(m.group(3)) > 0 or int(m.group(4) or 0) > 0))
+
+
+def _release_line(tag):
+    """(major, minor) of a release tag like `v1.2.3`, or None for a tag that is
+    not numbered that way (a date, a name)."""
+    m = re.match(r"^[^\d]*(\d+)\.(\d+)(?:\.\d+){0,2}$", str(tag).strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def read_ledger(path_or_doc):
@@ -4790,6 +4864,15 @@ def check_posts(views, text, registry=None, against=None, hold_days=SOCIAL_HOLD_
                     missing.append("'breaking'")
             elif re.search(r"\bbreak(s|ing)?\b", low):
                 r["breaking_not_declared"] = True
+            if trig == "release_published":
+                rel = ms.get("release") or {}
+                if rel.get("tag") and rel["tag"] not in body and \
+                        (rel.get("name") or rel["tag"]) not in body:
+                    missing.append("the release {}".format(rel["tag"]))
+                if rel.get("url") and rel["url"] not in urls:
+                    missing.append("the release's link")
+                if not re.search(r"\b(released|release|published)\b", low):
+                    missing.append("the word released / published")
             if row["kind"] == "weekly":
                 # the repository or one of the week's pull requests, in both forms
                 wrepo = row.get("repo") or pid.split(":")[1]

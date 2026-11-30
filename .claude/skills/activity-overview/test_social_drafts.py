@@ -205,6 +205,30 @@ class TestText(unittest.TestCase):
         self.assertIn('Its description: "{}"'.format(desc),
                       sd.draft_text(row, "linkedin", REPO))
 
+    def test_release_of_the_repository(self):
+        row = {"post_id": "release:o/r:v2.5.0", "kind": "release", "day": "2026-10-06",
+               "trigger": "release_published", "url": "https://github.com/o/r/releases/tag/v2.5.0",
+               "must_state": {"release": {"name": "v2.5.0", "tag": "v2.5.0", "date": "2026-10-06",
+                                          "url": "https://github.com/o/r/releases/tag/v2.5.0"},
+                              "notes": "## Changes\n- A thing"}}
+        self.assertEqual(sd.draft_text(row, "x", "o/r"),
+                         "Version v2.5.0 of o/r was released on 6 October 2026. "
+                         "https://github.com/o/r/releases/tag/v2.5.0")
+        mat = sd.post_material(row, [VIEW], FACTS, "o/r")
+        self.assertIn("A thing", mat["release_notes"])            # for the writer
+        self.assertIn("v2-5-0", sd.note_slug(row, "x"))
+
+    def test_weekly_names_the_patch_releases_and_stands_on_them_alone(self):
+        week = json.loads(json.dumps(WEEK))
+        week["must_state"]["patch_releases"] = [{"tag": "v1.2.1"}, {"tag": "v1.2.2"}]
+        self.assertIn(" Patch releases: v1.2.1, v1.2.2.",
+                      sd.draft_text(week, "linkedin", REPO, facts=FACTS))
+        for theme in week["must_state"]["themes"]:
+            theme["merged"] = []
+        text = sd.draft_text(week, "linkedin", REPO, facts=FACTS)
+        self.assertIn("Patch releases: v1.2.1, v1.2.2.", text)
+        self.assertNotIn("Merged:", text)
+
     def test_unknown_kind_has_no_text(self):
         row = dict(BY_TRIGGER["published"], trigger="something_new")
         self.assertIsNone(sd.draft_text(row, "x", REPO))

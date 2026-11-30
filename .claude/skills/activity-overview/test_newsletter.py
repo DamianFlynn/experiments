@@ -2058,9 +2058,15 @@ class TestSocialPosts(unittest.TestCase):
         # plumbing: no daily post, one weekly post covering every theme
         self.assertNotIn("train-pr-12", by)
         # ONE weekly post per week (the owner's decision), every theme in it
+        # and the week of a merge with no version change tells it too (its own
+        # daily post is one a follower does not need): the `merged_work` row
         self.assertEqual([(w["post_id"], w["day"]) for w in c["weekly"]],
-                         [("weekly:o/r:2026-W40", "2026-10-04")])
+                         [("weekly:o/r:2026-W40", "2026-10-04"),
+                          ("weekly:o/r:2026-W41", "2026-10-11")])
         self.assertEqual([t["theme"] for t in c["weekly"][0]["must_state"]["themes"]], ["ci"])
+        self.assertEqual([(t["theme"], t["merged"]) for t in
+                          c["weekly"][1]["must_state"]["themes"]],
+                         [(newsletter.MERGED_WORK_THEME, [13])])
         d = newsletter.daily_outline([self.v()], "2026-10-06", candidates=c)
         self.assertEqual([h["story"] for h in d["held"]], ["train-issue-5"])
         self.assertEqual(d["posts"], [])
@@ -2069,6 +2075,56 @@ class TestSocialPosts(unittest.TestCase):
         v["stories"]["all"][0]["released"][0]["date"] = "2026-10-20T00:00:00Z"
         p = next(x for x in self.cand(v)["posts"] if x.get("story") == "train-pr-11")
         self.assertEqual((p["day"], p["trigger"]), ("2026-10-09", "merged_not_published"))
+
+    def test_repository_releases(self):
+        v = self.v()
+        v["releases"] = [
+            {"name": "v2.5.0", "tag_name": "v2.5.0", "prerelease": False,
+             "published_at": "2026-10-06T10:00:00Z", "notes": "## Changes\n- A thing",
+             "url": "https://github.com/o/r/releases/tag/v2.5.0"},
+            {"name": "v2.5.1", "tag_name": "v2.5.1", "prerelease": False,
+             "published_at": "2026-10-07T10:00:00Z", "notes": "fix",
+             "url": "https://github.com/o/r/releases/tag/v2.5.1"},
+            {"name": "v3.0.0-rc1", "tag_name": "v3.0.0-rc1", "prerelease": True,
+             "published_at": "2026-10-08T10:00:00Z", "notes": "",
+             "url": "https://github.com/o/r/releases/tag/v3.0.0-rc1"},
+            {"name": "v2.4.0", "tag_name": "v2.4.0", "prerelease": False,
+             "published_at": "2026-09-01T10:00:00Z", "notes": "",
+             "url": "https://github.com/o/r/releases/tag/v2.4.0"}]
+        c = self.cand(v)
+        rel = [p for p in c["posts"] if p["kind"] == "release"]
+        # one post: not the patch, not the pre-release, not the one before the window
+        self.assertEqual([(p["post_id"], p["day"], p["trigger"]) for p in rel],
+                         [("release:o/r:v2.5.0", "2026-10-06", "release_published")])
+        # a project whose releases are all x.y.z: the first of a line has its post
+        only = self.v()
+        only["releases"] = [dict(v["releases"][1], name="v0.49.2", tag_name="v0.49.2")]
+        self.assertEqual([p["post_id"] for p in self.cand(only)["posts"]
+                          if p["kind"] == "release"], ["release:o/r:v0.49.2"])
+        self.assertEqual(rel[0]["must_state"]["release"]["url"],
+                         "https://github.com/o/r/releases/tag/v2.5.0")
+        self.assertIn("A thing", rel[0]["must_state"]["notes"])
+        # the patch release is named in its week's post
+        w41 = [w for w in c["weekly"] if w["post_id"].endswith("W41")][0]
+        self.assertEqual([x["tag"] for x in w41["must_state"]["patch_releases"]], ["v2.5.1"])
+        # the check: the release, its link and the word
+        good = ("<!-- post: release:o/r:v2.5.0 channel: x day: 2026-10-06 -->\n"
+                "Version v2.5.0 of o/r was released on 6 October 2026. "
+                "https://github.com/o/r/releases/tag/v2.5.0\n<!-- /post -->\n")
+        r = newsletter.check_posts([v], good, candidates=c)
+        self.assertTrue(r["ok"], r["posts"])
+        bad = good.replace("https://github.com/o/r/releases/tag/v2.5.0",
+                           "https://github.com/o/r").replace("v2.5.0 of", "of")
+        miss = newsletter.check_posts([v], bad, candidates=c)["posts"][0]["must_state_missing"]
+        self.assertIn("the release v2.5.0", miss)
+        self.assertIn("the release's link", miss)
+
+    def test_patch_release_rule(self):
+        for tag, patch in (("v1.2.3", True), ("1.2.3", True), ("v1.2.0", False),
+                           ("v2.0", False), ("2026-10-07", False), ("Release 1.1.0", False),
+                           ("v1.2.0.4", True), ("v3.0.0-rc1", False)):
+            with self.subTest(tag=tag):
+                self.assertEqual(newsletter._is_patch_release(tag), patch)
 
     def test_one_post_per_story_and_the_ledger(self):
         c = self.cand()
