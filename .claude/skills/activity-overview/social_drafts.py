@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 import sys
+import zoneinfo
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -35,10 +36,17 @@ import schedule  # noqa: E402
 VIEW_SCRIPT = os.path.join(HERE, "view.py")
 LINK_SCRIPT = os.path.join(HERE, "link.py")
 CHANNEL_TITLE = {"x": "X", "linkedin": "LinkedIn"}
+# The note's body carries no link: the posting step adds it from `source_url`
+# (a reply on X, the first comment on LinkedIn). An X body stays under 240
+# characters; the text is written and checked WITH its one link (a link counts
+# 23 on X, plus the space before it), then the link is taken out for the note.
+X_BODY_MAX = 239
+X_LIMIT = X_BODY_MAX + 24
+_URL_RE = re.compile(r"https?://[^\s<>\"']*[^\s<>\"'.,;:!?)]")
 MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August",
           "September", "October", "November", "December")
 DEFAULTS = {"enabled": True, "owner": None, "visibility": "shared",
-            "piece": "{stream}-{month}", "channels": list(newsletter.SOCIAL_CHANNELS),
+            "piece": "{stream}-{month}", "publish_time": None, "publish_tz": None, "channels": list(newsletter.SOCIAL_CHANNELS),
             "hashtags": [], "tags": ["social"],
             # an X post takes the first of the hashtags that fit its length, at
             # most this many (0: none)
@@ -181,7 +189,7 @@ def _quotable(text):
 def _add_while_fits(body, lead, pieces, tail, channel, most, sep=" "):
     """`body` with `lead` and as many of `pieces` as keep the post within its
     channel's limit (at most `most`); `body` unchanged when not even one fits."""
-    limit = newsletter.X_LIMIT if channel == "x" else newsletter.LINKEDIN_LIMIT
+    limit = X_LIMIT if channel == "x" else newsletter.LINKEDIN_LIMIT
     size = newsletter.x_length if channel == "x" else len
     out, taken = body, []
     for piece in pieces:
@@ -203,13 +211,13 @@ def draft_text(row, channel, repo, hashtags=(), x_hashtags=0, facts=None):
     path alone)."""
     facts = facts or {"changelog": {}, "titles": {}}
     text = _draft_text(row, channel, repo, hashtags, False, facts)
-    if text and channel == "x" and newsletter.x_length(text) > newsletter.X_LIMIT:
+    if text and channel == "x" and newsletter.x_length(text) > X_LIMIT:
         text = _draft_text(row, channel, repo, hashtags, True, facts)
     if text and channel == "x":
         # the first hashtags, in the settings' order, while the post still fits
         for tag in list(hashtags)[:max(0, int(x_hashtags or 0))]:
             longer = "{} #{}".format(text, tag.lstrip("#"))
-            if newsletter.x_length(longer) > newsletter.X_LIMIT:
+            if newsletter.x_length(longer) > X_LIMIT:
                 break
             text = longer
     return text
@@ -247,7 +255,7 @@ def _draft_text(row, channel, repo, hashtags, compact, facts):
                     else rel["module"], rel["version"]) for rel in rels[1:]),
                 " Breaking change." if ms.get("breaking") else "")
         tail = _tail(channel, first["url"], hashtags)
-        limit = newsletter.X_LIMIT if channel == "x" else newsletter.LINKEDIN_LIMIT
+        limit = X_LIMIT if channel == "x" else newsletter.LINKEDIN_LIMIT
         size = newsletter.x_length if channel == "x" else len
         # what the version changed, in the changelog's own words
         quotes = [q for q in map(_quotable, facts["changelog"].get(
@@ -444,7 +452,7 @@ def with_hashtags(text, channel, hashtags, x_hashtags):
     if channel == "x":
         for tag in list(hashtags)[:max(0, int(x_hashtags or 0))]:
             longer = "{} #{}".format(text, tag.lstrip("#"))
-            if newsletter.x_length(longer) > newsletter.X_LIMIT:
+            if newsletter.x_length(longer) > X_LIMIT:
                 break
             text = longer
         return text
@@ -491,7 +499,7 @@ def writer_brief(row, material, assembled, link, hashtags, x_hashtags, problems=
                  for t in list(hashtags)[:max(0, int(x_hashtags or 0))])
     li_tags = len("\n\n" + tags_line(hashtags)) if hashtags else 0
     parts = [WRITER_RULES.format(post_id=row["post_id"], day=row["day"], link=link,
-                                 x_room=newsletter.X_LIMIT - x_tags,
+                                 x_room=X_LIMIT - x_tags,
                                  li_room=newsletter.LINKEDIN_LIMIT - li_tags)]
     if problems:
         parts.append("YOUR LAST ATTEMPT FAILED THE CHECK. Fix exactly these and print both "
@@ -542,7 +550,16 @@ def _yaml(value):
         return "[" + ", ".join(_yaml(v) for v in value) + "]"
     if isinstance(value, bool):
         return "true" if value else "false"
-    return "'" + str(value).replace("'", "''") + "'"
+    text = str(value)
+    # a plain word needs no quotes (`type: draft-post`), so a reader that greps
+    # the property finds it; anything YAML could read as another type is quoted
+    if _PLAIN_RE.match(text) and text.lower() not in _YAML_WORDS:
+        return text
+    return "'" + text.replace("'", "''") + "'"
+
+
+_PLAIN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_YAML_WORDS = {"true", "false", "yes", "no", "on", "off", "null", "y", "n"}
 
 
 def slugify(text, limit=80):
@@ -568,13 +585,45 @@ def post_title(row, channel, stream_title):
                                        CHANNEL_TITLE.get(channel, channel), row["day"]).replace("  ", " ")
 
 
-def render_note(row, channel, text, check, settings, stream, repo, today):
-    """The Markdown of one draft note. The body is the post text alone, so the
-    posting step can take it as it stands; everything else is a property."""
+def without_links(text):
+    """(the text with every link taken out, the links in order). A line that
+    was only a link goes with it; the hashtags stay the last line."""
+    links = _URL_RE.findall(text)
+    lines = []
+    for line in text.split("\n"):
+        if _URL_RE.search(line):
+            line = re.sub(r"[ \t]{2,}", " ", _URL_RE.sub("", line)).strip()
+            line = re.sub(r"\s+([.,;:])", r"\1", line)
+            if not line:
+                continue
+        lines.append(line.rstrip())
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip(), links
+
+
+def publish_at(day, channel, settings, now):
+    """The instant a post of `day` goes out (`publish_time` in `publish_tz`,
+    with its offset), or None when the settings name no time or it has passed."""
+    when, zone = settings.get("publish_time"), settings.get("publish_tz")
+    if isinstance(when, dict):
+        when = when.get(channel) or when.get("default")
+    if not when or not zone:
+        return None
+    hour, minute = (int(x) for x in str(when).split(":")[:2])
+    at = datetime.datetime.combine(datetime.date.fromisoformat(day),
+                                   datetime.time(hour, minute), zoneinfo.ZoneInfo(zone))
+    return at.isoformat() if at > now else None
+
+
+def render_note(row, channel, text, check, settings, stream, repo, today, now=None):
+    """The Markdown of one draft note: a bundle's `index.md`. The body is the
+    post text alone, WITHOUT its link (the posting step adds the link from
+    `source_url`); everything else is a property."""
     ms = row.get("must_state") or {}
-    link = (ms.get("released") or [{}])[0].get("url") \
+    body, links = without_links(text) if text is not None else (None, [])
+    link = (links or [None])[0] or (ms.get("released") or [{}])[0].get("url") \
         or _release(ms).get("url") or _pr(ms).get("url") \
-        or ms.get("module_url") or row.get("url")
+        or ms.get("module_url") or (ms.get("item") or {}).get("url") or row.get("url") \
+        or ("https://github.com/{}".format(repo) if repo else None)
     props = [("type", "draft-post"),
              ("title", post_title(row, channel, stream["title"])),
              ("status", "draft")]
@@ -585,16 +634,19 @@ def render_note(row, channel, text, check, settings, stream, repo, today):
               ("tags", list(settings["tags"]) + [stream["id"]]),
               ("created", today),
               ("channel", channel),
-              ("post_day", row["day"]),
+              ("post_day", row["day"])]
+    at = publish_at(row["day"], channel, settings,
+                    now or datetime.datetime.now(datetime.timezone.utc))
+    if at:
+        props.append(("publish_at", at))
+    if link:
+        props.append(("source_url", link))
+    props += [("issue", piece_slug(settings, stream["id"], row["day"])),
               ("post_id", row["post_id"]),
               ("post_kind", row["trigger"]),
               ("stream", stream["id"]),
               ("repository", repo or ""),
               ("check", check["result"])]
-    if link:
-        props.append(("source_url", link))
-    if check.get("length") is not None:
-        props.append(("length", str(check["length"])))
     if check.get("problems"):
         props.append(("check_problems", check["problems"]))
     if check.get("written_by"):
@@ -602,16 +654,21 @@ def render_note(row, channel, text, check, settings, stream, repo, today):
     if check.get("writer_problems"):
         props.append(("writer_problems", check["writer_problems"]))
     head = "---\n" + "\n".join("{}: {}".format(k, _yaml(v)) for k, v in props) + "\n---\n\n"
-    if text is None:
+    if body is None:
         body = ("No text was written: this step has no sentence for a post of kind `{}`.\n"
-                "Its facts:\n\n```json\n{}\n```\n".format(
+                "Its facts:\n\n```json\n{}\n```".format(
                     row["trigger"], json.dumps(ms, indent=1, ensure_ascii=False)))
-    else:
-        body = text + "\n"
-    return head + body
+    return head + body + "\n"
+
+
+def piece_slug(settings, stream_id, day):
+    """The folder of the period piece (the month's issue) a post belongs to."""
+    return settings["piece"].format(stream=stream_id, month=day[:7])
 
 
 def render_piece_stub(title, settings, stream_id, today):
+    """The period piece's first `index.md`. Its body is public once the piece
+    is published, so it says nothing about drafts or folders."""
     props = [("type", "content-piece"), ("title", title), ("format", "blog"),
              ("status", "idea")]
     if settings.get("owner"):
@@ -619,8 +676,15 @@ def render_piece_stub(title, settings, stream_id, today):
     props += [("visibility", settings["visibility"]),
               ("tags", [stream_id]), ("created", today)]
     return ("---\n" + "\n".join("{}: {}".format(k, _yaml(v)) for k, v in props) + "\n---\n\n"
-            "The issue for this period is not written yet. The social-post drafts of the "
-            "period are in `posts/`.\n")
+            "The issue for this period is not written yet.\n")
+
+
+def x_body_problem(text):
+    """Why an X post's body (its text without the link) is too long, or None."""
+    size = len(without_links(text)[0])
+    return None if size <= X_BODY_MAX else \
+        "the X post without its link is {} characters; it must be under {}".format(
+            size, X_BODY_MAX + 1)
 
 
 def check_result(report, row, channel):
@@ -759,7 +823,7 @@ def build_views(cfg, stream, store, lo, hi, run=subprocess.run):
 
 
 def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
-                 build=build_views):
+                 build=build_views, now=None):
     """Draft what became postable for one stream. Returns the number of notes
     written (or that would be, with dry_run)."""
     settings = social_settings(raw, stream["id"])
@@ -893,6 +957,9 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
                         if (row["post_id"], ch) not in tried:
                             continue
                         res = check_result(rep, row, ch)
+                        long = x_body_problem(tried[(row["post_id"], ch)]) if ch == "x" else None
+                        if long:
+                            res = {"result": "failed", "problems": res["problems"] + [long]}
                         if res["result"] == "passed":
                             texts[(row["post_id"], ch)] = tried[(row["post_id"], ch)]
                             authors[(row["post_id"], ch)] = "writer"
@@ -914,9 +981,8 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
         for row in rows:
             repo = row.get("repo") or default_repo
             month = row["day"][:7]
-            piece = os.path.join(settings["notes_dir"], settings["piece"].format(
-                stream=stream["id"], month=month))
-            index = os.path.join(piece, "index.md")
+            index = os.path.join(settings["notes_dir"],
+                                 piece_slug(settings, stream["id"], row["day"]), "index.md")
             if not os.path.exists(index) and not dry_run:
                 d = datetime.date.fromisoformat(month + "-01")
                 write_text(index, render_piece_stub(
@@ -933,12 +999,16 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
                                 if p.startswith(ch + " post") or p.startswith("the " + ch + " ")]
                         if mine:
                             check["writer_problems"] = mine
-                path = os.path.join(piece, "posts", note_slug(row, ch) + ".md")
+                long = x_body_problem(text) if text is not None and ch == "x" else None
+                if long:
+                    check = dict(check, result="failed", problems=check["problems"] + [long])
+                # one bundle per post and channel, directly under the notes folder
+                path = os.path.join(settings["notes_dir"], note_slug(row, ch), "index.md")
                 log("{} {} {} [{}] -> {}".format(stream["id"], row["day"], row["post_id"],
                                                  check["result"], path))
                 if not dry_run and not os.path.exists(path):   # never over an edited note
                     write_text(path, render_note(row, ch, text, check, settings, stream,
-                                                 repo, today.isoformat()))
+                                                 repo, today.isoformat(), now))
                 written += 1
             drafted[row["post_id"]] = {"day": row["day"], "drafted": today.isoformat()}
     if not dry_run:
