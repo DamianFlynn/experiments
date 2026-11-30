@@ -334,8 +334,10 @@ class TestDraftStream(unittest.TestCase):
                        "repo": "bicep-registry-modules", "enabled": True}
         self.raw = {"social": {"notes_dir": self.notes, "owner": "[[me]]"},
                     "streams": [{"id": "s1"}]}
+        # merged_not_published carries `release` as a status sentence, a release
+        # post as an object: both run through the whole step
         self.rows = [BY_TRIGGER["published"], BY_TRIGGER["owner_added"],
-                     BY_TRIGGER["weekly_engineered"]]
+                     BY_TRIGGER["weekly_engineered"], BY_TRIGGER["merged_not_published"]]
         view = os.path.join(self.tmp, "view.json")
         with open(view, "w") as fh:
             json.dump(VIEW, fh)
@@ -418,16 +420,16 @@ class TestDraftStream(unittest.TestCase):
         for trig in ("closed_not_planned", "closed_after_post", "merged_no_release",
                      "merged_release_unknown"):
             self.assertIn(trig, sd.DEFAULTS["skip_kinds"])
-        noisy = {"post_id": "story:o/r:train-pr-7", "kind": "story", "day": "2026-10-10",
+        noisy = {"post_id": "story:o/r:train-pr-9001", "kind": "story", "day": "2026-10-10",
                  "trigger": "merged_no_release", "title": "Fix x",
                  "must_state": {"merged_on": "2026-10-10", "modules": [], "prs": [
                      {"number": 7, "url": "https://github.com/o/r/pull/7", "state": "merged"}]}}
         newsletter.social_candidates([])["posts"].append(noisy)
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 2 * len(self.rows))
-        self.assertFalse([n for n in self._notes() if "train-pr-7" in n])
+        self.assertFalse([n for n in self._notes() if "train-pr-9001" in n])
         self.raw["social"]["skip_kinds"] = []
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 2)
-        self.assertEqual(len([n for n in self._notes() if "train-pr-7" in n]), 2)
+        self.assertEqual(len([n for n in self._notes() if "train-pr-9001" in n]), 2)
 
     def test_a_post_with_nothing_to_tell_gets_no_note_and_is_not_tried_again(self):
         for theme in WEEK["must_state"]["themes"]:
@@ -444,6 +446,31 @@ class TestDraftStream(unittest.TestCase):
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 0)
         self.raw = {"streams": [{"id": "s1"}]}
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 0)
+
+
+class TestMainKeepsGoing(unittest.TestCase):
+    def test_one_streams_error_does_not_stop_the_others(self):
+        tmp = tempfile.mkdtemp(prefix="ao-social-main-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        path = os.path.join(tmp, "streams.json")
+        with open(path, "w") as fh:
+            json.dump({"social": {"notes_dir": os.path.join(tmp, "n")}}, fh)
+        streams = [{"id": "a", "enabled": True}, {"id": "b", "enabled": True}]
+        seen = []
+
+        def draft(cfg, raw, stream, today, **kw):
+            seen.append(stream["id"])
+            if stream["id"] == "a":
+                raise AttributeError("'str' object has no attribute 'get'")
+            return 3
+        with mock.patch.object(sd.schedule, "load_streams", lambda p: {"streams": streams}), \
+                mock.patch.object(sd.schedule, "select_streams", lambda cfg, ids: streams), \
+                mock.patch.object(sd, "draft_stream", draft), \
+                mock.patch("sys.stderr"), mock.patch("builtins.print") as out:
+            self.assertEqual(sd.main(["--streams", path]), 1)
+        self.assertEqual(seen, ["a", "b"])
+        self.assertIn("3 note(s)", out.call_args[0][0])
+        self.assertIn("1 stream(s) failed", out.call_args[0][0])
 
 
 class TestWriter(unittest.TestCase):
