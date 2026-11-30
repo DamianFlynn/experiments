@@ -977,8 +977,31 @@ stands (it holds a double quote) is left out.
 ownership change on a pattern (`*`) is not a module and has no post.
 
 People are named by display name only, where the outline row gives one; no handle is ever
-written. The texts stay plain: the facts, the record's words and the link. Telling a story
-in full is still the written step (`reference/social.md`).
+written.
+
+**The writer (optional).** The assembled text states the facts; it does not tell a reader
+why they matter. With `social.writer` set, a program of your choice writes each post:
+
+```json
+"writer": {"command": ["/path/to/program", "--its", "arguments"], "timeout": 300}
+```
+
+For each post the step runs the command once, with a brief on its standard input: the
+rules (`social_drafts.WRITER_RULES`: lead with what changed and for whom, only what the
+material states, record text in quotes, plain text, the room left in each channel), the
+assembled text as the facts that must appear, and the material (the outline row, the pull
+requests and issues with their descriptions, the changelog items). It reads the two posts
+from the program's standard output, adds the hashtags, and **checks them with the post
+check**. A post that fails is asked for once more with the problems listed; if it fails
+again, the assembled text is kept. The note says which it holds: `written_by: writer` or
+`written_by: assembled` (with `writer_problems`).
+
+- The program gets no token from this step (`GITHUB_TOKEN` and `GH_TOKEN` are removed from
+  its environment) and should be given no tools: the material is public record text, and a
+  description can contain anything. The brief marks it as data.
+- Nothing the writer prints is posted; the owner reviews every note.
+- A program that fails, times out or prints nothing costs nothing: the assembled text stays.
+- `--dry-run` does not call it.
 
 ```bash
 python3 social_drafts.py --streams streams.json --dry-run            # list, write no note
