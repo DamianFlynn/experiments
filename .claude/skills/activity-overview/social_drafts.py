@@ -6,7 +6,8 @@ After the scheduled gather, this step reads each stream's stores, asks
 each post from the facts its outline row must state (no model: the text is a
 fixed sentence per kind of post), checks it with `newsletter.check_posts`, and
 writes one Markdown note per post and channel into a notes folder, with
-`status: draft`. Nothing is posted. The owner reviews, edits and approves the
+`status: draft`. Nothing is posted. A weekly post covers a whole week, Monday to
+Sunday, also across a month boundary. The owner reviews, edits and approves the
 notes; the voice pass and the posting service come after that.
 
     python3 social_drafts.py --streams streams.json [--stream ID ...]
@@ -641,6 +642,75 @@ def check_result(report, row, channel):
             "problems": problems}
 
 
+# --- whole weeks -------------------------------------------------------------------
+#
+# A store holds one month, so a month's view cuts the week its first day falls
+# in: the weekly row of 1 November 2026 (a Sunday) covers one day. A post for a
+# reader covers the whole week, Monday to Sunday: the part the earlier month's
+# view holds is joined to it. The week belongs to the month its Sunday is in.
+
+def week_monday(row):
+    """The Monday of a weekly row's week (`must_state.week`, `2026-W44`)."""
+    y, w = str(row["must_state"]["week"]).split("-W")
+    return datetime.date.fromisocalendar(int(y), int(w), 1)
+
+
+def join_week(row, before):
+    """`row` (the later month's part of a week) with `before` (the earlier
+    month's part of the same week, or None when that month had nothing):
+    the themes' pull requests, the closures and the patch releases of both,
+    from the week's Monday. Pure."""
+    ms = row["must_state"]
+    old = (before or {}).get("must_state") or {}
+    themes = {}
+    for t in (old.get("themes") or []) + (ms.get("themes") or []):
+        cur = themes.setdefault(t["theme"], dict(t, merged=[], opened=[]))
+        for what in ("merged", "opened"):
+            cur[what] = sorted(set(cur[what]) | set(t.get(what) or []))
+    patches = {r.get("tag"): r for r in
+               (old.get("patch_releases") or []) + (ms.get("patch_releases") or [])}
+    joined = dict(ms, covers_from=week_monday(row).isoformat(),
+                  themes=sorted(themes.values(), key=lambda t: (
+                      -len(t["merged"]), -len(t["opened"]), t["theme"])),
+                  closures_not_posted=list(old.get("closures_not_posted") or [])
+                  + list(ms.get("closures_not_posted") or []),
+                  patch_releases=sorted(patches.values(), key=lambda r: (
+                      r.get("date") or "", r.get("tag") or "")))
+    return dict(row, must_state=joined)
+
+
+def whole_weeks(weekly, lo, earlier, views):
+    """The month's weekly rows with the week its first day cuts made whole.
+    `earlier` is the weekly rows of the month before (None when that month's
+    store is not there: the cut week then stays as the view has it, with the
+    days it covers). A week the month before holds alone (nothing happened in
+    this month's part) is taken over once this month's coverage reaches its
+    Sunday. Returns (rows, ids of the rows that hold the earlier month's part)."""
+    if earlier is None:
+        return list(weekly), set()
+    old = {r["post_id"]: r for r in earlier}
+    out, wide, seen = [], set(), set()
+    for row in weekly:
+        seen.add(row["post_id"])
+        if week_monday(row) < lo:
+            row = join_week(row, old.get(row["post_id"]))
+            wide.add(row["post_id"])
+        out.append(row)
+    for pid, row in old.items():
+        sunday = week_monday(row) + datetime.timedelta(days=6)
+        if pid in seen or sunday < lo:
+            continue
+        repo = row.get("repo") or pid.split(":")[1]
+        mine = [v for v in views if newsletter._slug(v) == repo] or list(views)
+        if not any(newsletter.absence_provable(v, sunday.isoformat()) for v in mine):
+            continue
+        ms = {k: v for k, v in row["must_state"].items() if k != "pending"}
+        out.append(dict(row, day=sunday.isoformat(),
+                        must_state=dict(ms, covers_to=sunday.isoformat())))
+        wide.add(pid)
+    return out, wide
+
+
 # --- one stream --------------------------------------------------------------------
 
 def read_json(path, default):
@@ -705,36 +775,74 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
     registry = read_json(cfg["people"], None)
     written = 0
     this = today.replace(day=1)
+    months = {}
+
+    def load(first):
+        """One month's views, candidates and facts (None without its store)."""
+        if first not in months:
+            months[first] = None
+            store = schedule.store_path(cfg, stream, first)
+            if os.path.exists(store):
+                lo, hi = schedule.month_bounds(first)
+                loaded = [(read_json(path, None), repo)
+                          for path, repo in build(cfg, stream, store, lo, hi)]
+                views = [v for v, _r in loaded if v]
+                if views:
+                    months[first] = {
+                        "lo": lo, "loaded": loaded, "views": views,
+                        "cand": newsletter.social_candidates(newsletter.join_members(views)),
+                        "facts": build_facts(views)}
+        return months[first]
+
+    def due(r):
+        return start <= r["day"] <= yesterday and not r["must_state"].get("pending") \
+            and r["post_id"] not in drafted and r["trigger"] not in settings["skip_kinds"]
+
     for first in (schedule.prev_month(this), this):
-        store = schedule.store_path(cfg, stream, first)
-        if not os.path.exists(store):
+        data = load(first)
+        if data is None:
             continue
-        lo, hi = schedule.month_bounds(first)
-        loaded = []
-        for path, repo in build(cfg, stream, store, lo, hi):
-            loaded.append((read_json(path, None), repo))
-        views = [v for v, _r in loaded if v]
-        if not views:
-            continue
+        lo, loaded, views, cand, facts = (data[k] for k in
+                                          ("lo", "loaded", "views", "cand", "facts"))
         default_repo = loaded[0][1] if len(loaded) == 1 else None
-        cand = newsletter.social_candidates(newsletter.join_members(views))
-        facts = build_facts(views)
-        rows = [r for r in cand["posts"] + cand["weekly"]
-                if start <= r["day"] <= yesterday and not r["must_state"].get("pending")
-                and r["post_id"] not in drafted
-                and r["trigger"] not in settings["skip_kinds"]]
+        # a week the month's first day cuts is told whole: its earlier days are
+        # in the month before, which is read only when such a week is due
+        wide, wide_views = set(), views
+        before_first = schedule.prev_month(first)
+        cut = [r for r in cand["weekly"] if week_monday(r) < lo and due(r)]
+        before = load(before_first) if cut or before_first in months else None
+        if before is not None:
+            weekly, wide = whole_weeks(cand["weekly"], lo, before["cand"]["weekly"], views)
+            cand = dict(cand, weekly=weekly)
+            if wide:
+                wide_views = views + before["views"]
+                facts = {k: {**before["facts"][k], **facts[k]} for k in facts}
+        rows = [r for r in cand["posts"] + cand["weekly"] if due(r)]
+
+        def checked(blocks_of, cand=cand, views=views, wide=wide, wide_views=wide_views):
+            """check_posts for {(post_id, channel): block}: a week joined from
+            two months is checked against both months' views."""
+            report = {"posts": []}
+            for is_wide, over in ((False, views), (True, wide_views)):
+                part = [b for (pid, _ch), b in blocks_of.items() if (pid in wide) == is_wide]
+                if not part:
+                    continue
+                rep = newsletter.check_posts(over, "\n".join(part), registry=registry,
+                                             candidates=cand)
+                report["posts"] += rep.get("posts") or []
+                if rep.get("error"):
+                    report["error"] = rep["error"]
+            return report
         if not rows:
             log("{} {}: nothing new to draft".format(stream["id"], first.isoformat()[:7]))
             continue
-        texts, blocks, kept = {}, [], []
+        texts, kept = {}, []
         for row in rows:
             repo = row.get("repo") or default_repo
             for ch in settings["channels"]:
                 text = draft_text(row, ch, repo, settings["hashtags"],
                                   settings["x_hashtags"], facts)
                 texts[(row["post_id"], ch)] = text
-                if text is not None:
-                    blocks.append(post_block(row, ch, text))
             if row["trigger"] in NOTHING_TO_TELL and all(
                     texts[(row["post_id"], ch)] is None for ch in settings["channels"]):
                 log("{} {} {}: nothing to tell, not drafted".format(
@@ -747,13 +855,9 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
         writer = settings.get("writer")
         if writer and not dry_run:
             def check(cands):
-                if not cands:
-                    return {"posts": []}
                 by_id = {r["post_id"]: r for r in rows}
-                return newsletter.check_posts(
-                    views, "\n".join(post_block(by_id[pid], ch, t)
-                                     for (pid, ch), t in cands.items()),
-                    registry=registry, candidates=cand)
+                return checked({(pid, ch): post_block(by_id[pid], ch, t)
+                                for (pid, ch), t in cands.items()})
             todo = [r for r in rows if all(texts[(r["post_id"], ch)] for ch in settings["channels"])]
             problems = {}
             for _attempt in (1, 2):
@@ -766,7 +870,8 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
                         or ms.get("module_url") or (ms.get("item") or {}).get("url") \
                         or ("https://github.com/{}".format(repo) if repo else row.get("url"))
                     brief = writer_brief(
-                        row, post_material(row, views, facts, repo),
+                        row, post_material(row, wide_views if row["post_id"] in wide
+                                          else views, facts, repo),
                         {ch: texts[(row["post_id"], ch)] for ch in settings["channels"]},
                         link, settings["hashtags"], settings["x_hashtags"],
                         problems.get(row["post_id"]))
@@ -803,10 +908,9 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
                 writer_notes[row["post_id"]] = problems.get(row["post_id"]) or []
                 log("{} {} {}: the written text failed the check twice, kept the "
                     "assembled text".format(stream["id"], row["day"], row["post_id"]))
-            blocks = [post_block(r, ch, texts[(r["post_id"], ch)]) for r in rows
-                      for ch in settings["channels"] if texts[(r["post_id"], ch)]]
-        report = newsletter.check_posts(views, "\n".join(blocks), registry=registry,
-                                        candidates=cand) if blocks else {"posts": []}
+        report = checked({(r["post_id"], ch): post_block(r, ch, texts[(r["post_id"], ch)])
+                          for r in rows for ch in settings["channels"]
+                          if texts[(r["post_id"], ch)]})
         for row in rows:
             repo = row.get("repo") or default_repo
             month = row["day"][:7]

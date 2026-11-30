@@ -183,7 +183,9 @@ whole period (no `windows_without_tags`). Everywhere else the projection says un
 outline keeps the row pending: the merged-release hold (a gap in tag coverage inside the period
 turns it into `merged_release_unknown`), the label-only orphan hold, and the weekly post (due on
 the week's Sunday, pending until a view covers it; its `covers_from` / `covers_to` give the span
-its counts cover when the week starts before the view). PR and review states past the coverage
+its counts cover when the week starts before the view; the nightly drafts join that week's
+earlier days from the month before, so a drafted weekly post covers Monday to Sunday,
+`docs/SCHEDULING.md` 13b). PR and review states past the coverage
 are unknown.
 
 The outline uses the same projection: a `merged_not_published` post due after the view's
