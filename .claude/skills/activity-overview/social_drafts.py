@@ -48,6 +48,11 @@ DEFAULTS = {"enabled": True, "owner": None, "visibility": "shared",
                            "merged_no_release", "merged_release_unknown"]}
 
 
+# Kinds of post that are left out, with no note, when the record gives nothing to
+# tell (a week in which no person merged anything; an ownership pattern)
+NOTHING_TO_TELL = ("weekly_engineered", "owner_added", "deprecated")
+
+
 class SocialError(ValueError):
     pass
 
@@ -130,15 +135,61 @@ def _quoted_title(title):
     return '"{}"'.format(str(title or "").replace("`", "").replace('"', "'").strip())
 
 
-def draft_text(row, channel, repo, hashtags=(), x_hashtags=0):
+def build_facts(views):
+    """What the record says beyond an outline row, for a post that tells what
+    happened: the changelog items of each published version, and the title of
+    each pull request. {"changelog": {(module, version): [text]},
+    "titles": {(owner/repo, number): title}}."""
+    facts = {"changelog": {}, "titles": {}}
+    for view in views:
+        slug = newsletter._slug(view)
+        for pr in view.get("prs") or []:
+            # a dependency update by an automation account is not told by title
+            if pr.get("title") and not str(pr.get("author") or "").endswith("[bot]"):
+                facts["titles"][(slug, pr.get("number"))] = pr["title"]
+        for mod in (view.get("module_changes") or {}).get("modules") or []:
+            for entry in mod.get("changelog") or []:
+                items = [i.get("text") for sec in entry.get("sections") or []
+                         for i in sec.get("items") or [] if i.get("text")]
+                if items:
+                    facts["changelog"][(mod.get("area"), entry.get("version"))] = items
+    return facts
+
+
+def _quotable(text):
+    """A record text as it is quoted in a post, or None when it cannot be
+    (it holds a double quote, or a line break)."""
+    text = str(text or "").replace("`", "").strip()
+    return None if not text or '"' in text or "\n" in text else '"{}"'.format(text)
+
+
+def _add_while_fits(body, lead, pieces, tail, channel, most, sep=" "):
+    """`body` with `lead` and as many of `pieces` as keep the post within its
+    channel's limit (at most `most`); `body` unchanged when not even one fits."""
+    limit = newsletter.X_LIMIT if channel == "x" else newsletter.LINKEDIN_LIMIT
+    size = newsletter.x_length if channel == "x" else len
+    out, taken = body, []
+    for piece in pieces:
+        if len(taken) >= most:
+            break
+        cand = body + lead + sep.join(taken + [piece])
+        if size(cand + tail) > limit:
+            break
+        taken.append(piece)
+        out = cand
+    return out
+
+
+def draft_text(row, channel, repo, hashtags=(), x_hashtags=0, facts=None):
     """The neutral text of one post for one channel, from what its outline row
     must state; None for a kind of post this step has no sentence for (the
     note then says so and carries the facts). Plain text, facts only. On X a
     text over the limit is written again in a compact form (the module by its
     path alone)."""
-    text = _draft_text(row, channel, repo, hashtags, False)
+    facts = facts or {"changelog": {}, "titles": {}}
+    text = _draft_text(row, channel, repo, hashtags, False, facts)
     if text and channel == "x" and newsletter.x_length(text) > newsletter.X_LIMIT:
-        text = _draft_text(row, channel, repo, hashtags, True)
+        text = _draft_text(row, channel, repo, hashtags, True, facts)
     if text and channel == "x":
         # the first hashtags, in the settings' order, while the post still fits
         for tag in list(hashtags)[:max(0, int(x_hashtags or 0))]:
@@ -149,7 +200,7 @@ def draft_text(row, channel, repo, hashtags=(), x_hashtags=0):
     return text
 
 
-def _draft_text(row, channel, repo, hashtags, compact):
+def _draft_text(row, channel, repo, hashtags, compact, facts):
     ms, trig = row.get("must_state") or {}, row.get("trigger")
     mod = _first_module(ms)
     area, info = mod.get("area") or ms.get("module"), mod.get("info") or ms.get("info")
@@ -183,6 +234,11 @@ def _draft_text(row, channel, repo, hashtags, compact):
         tail = _tail(channel, first["url"], hashtags)
         limit = newsletter.X_LIMIT if channel == "x" else newsletter.LINKEDIN_LIMIT
         size = newsletter.x_length if channel == "x" else len
+        # what the version changed, in the changelog's own words
+        quotes = [q for q in map(_quotable, facts["changelog"].get(
+            (first["module"], first["version"])) or []) if q]
+        body = _add_while_fits(body, " From its changelog: ", quotes, tail, channel,
+                               1 if channel == "x" else 4)
         if size(body + tail) > limit and (compact or channel != "x"):
             # too many versions for one post: name as many as fit and say so; the
             # check then fails on the versions left out, for the owner to decide
@@ -219,11 +275,19 @@ def _draft_text(row, channel, repo, hashtags, compact):
         body = "Proposed new module: {}{}, in an open pull request. Not published.".format(
             what[4:] if what.startswith("the ") else what,
             ", for {}".format(rtype) if rtype else "")
-        return body + _tail(channel, pr["url"], hashtags)
+        tail = _tail(channel, pr["url"], hashtags)
+        desc = _quotable((info or {}).get("description"))
+        if desc and not compact:
+            body = _add_while_fits(body, " Its description: ", [desc], tail, channel, 1)
+        return body + tail
     if trig == "breaking_declared_open" and pr and what:
         body = ("Pull request #{} declares a breaking change to {}. It is open, not merged, "
                 "and not published.".format(pr["number"], what))
-        return body + _tail(channel, pr["url"], hashtags)
+        tail = _tail(channel, pr["url"], hashtags)
+        quotes = [q for q in map(_quotable, ms.get("items") or []) if q]
+        body = _add_while_fits(body, " Declared breaking: ", quotes, tail, channel,
+                               1 if channel == "x" else 4)
+        return body + tail
     if trig in ("closed_not_planned", "closed_after_post") and (ms.get("item") or {}).get("url"):
         item = ms["item"]
         body = "{} #{}, {}, was {} on {}.".format(
@@ -239,6 +303,8 @@ def _draft_text(row, channel, repo, hashtags, compact):
         body += " Reason given: {}.".format(str(ms["reason"]).replace("_", " ")) \
             if ms.get("reason") else " No reason is stated."
         return body + _tail(channel, item["url"], hashtags)
+    if trig in ("owner_added", "deprecated") and "*" in str(area or ""):
+        return None            # an ownership pattern, not a module
     if trig == "owner_added" and what and ms.get("module_url"):
         who = _names(ms.get("people"))
         body = "{} has a new owner: {} added to its owner file on {}.".format(
@@ -255,12 +321,33 @@ def _draft_text(row, channel, repo, hashtags, compact):
             body += " No replacement is named."
         return body + _tail(channel, link, hashtags)
     if trig == "weekly_engineered" and ms.get("themes") and repo:
-        themes = [t.get("title_hint") for t in ms["themes"] if t.get("title_hint")]
-        body = "Engineering work in {} from {} to {}: {}.".format(
-            repo, long_date(ms["covers_from"]), long_date(ms["covers_to"]),
-            "; ".join(themes))
-        return body + _tail(channel, "https://github.com/{}".format(repo),
-                            hashtags)
+        tail = _tail(channel, "https://github.com/{}".format(repo), hashtags)
+        span = "{} to {}".format(long_date(ms["covers_from"]), long_date(ms["covers_to"]))
+
+        def named(numbers):
+            out = []
+            for n in numbers or []:
+                q = _quotable(facts["titles"].get((repo, n)))
+                if q:
+                    out.append("{} (#{})".format(q, n))
+            return out
+        merged = [x for t in ms["themes"] for x in named(t.get("merged"))]
+        done = {n for t in ms["themes"] for n in t.get("merged") or []}
+        opened = [x for t in ms["themes"]
+                  for x in named([n for n in t.get("opened") or [] if n not in done])]
+        most = 1 if channel == "x" else 8
+        body = "Engineering work in {}, {}.".format(repo, span)
+        told = body
+        if not merged:
+            return None        # nothing a person merged that week: no post
+        told = _add_while_fits(told, " Merged: ", merged, tail, channel, most, "; ")
+        if told == body:
+            return None        # not even one title fits
+        told += "."
+        if opened and channel != "x":
+            more = _add_while_fits(told, " Opened: ", opened, tail, channel, most, "; ")
+            told = more + "." if more != told else told
+        return told + tail
     return None
 
 
@@ -449,6 +536,7 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
             continue
         default_repo = loaded[0][1] if len(loaded) == 1 else None
         cand = newsletter.social_candidates(newsletter.join_members(views))
+        facts = build_facts(views)
         rows = [r for r in cand["posts"] + cand["weekly"]
                 if start <= r["day"] <= yesterday and not r["must_state"].get("pending")
                 and r["post_id"] not in drafted
@@ -456,15 +544,23 @@ def draft_stream(cfg, raw, stream, today, since=None, dry_run=False, log=print,
         if not rows:
             log("{} {}: nothing new to draft".format(stream["id"], first.isoformat()[:7]))
             continue
-        texts, blocks = {}, []
+        texts, blocks, kept = {}, [], []
         for row in rows:
             repo = row.get("repo") or default_repo
             for ch in settings["channels"]:
                 text = draft_text(row, ch, repo, settings["hashtags"],
-                                  settings["x_hashtags"])
+                                  settings["x_hashtags"], facts)
                 texts[(row["post_id"], ch)] = text
                 if text is not None:
                     blocks.append(post_block(row, ch, text))
+            if row["trigger"] in NOTHING_TO_TELL and all(
+                    texts[(row["post_id"], ch)] is None for ch in settings["channels"]):
+                log("{} {} {}: nothing to tell, not drafted".format(
+                    stream["id"], row["day"], row["post_id"]))
+                drafted[row["post_id"]] = {"day": row["day"], "drafted": None}
+            else:
+                kept.append(row)
+        rows = kept
         report = newsletter.check_posts(views, "\n".join(blocks), registry=registry,
                                         candidates=cand) if blocks else {"posts": []}
         for row in rows:

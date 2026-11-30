@@ -24,6 +24,21 @@ BY_TRIGGER = {}
 for _row in ROWS:
     BY_TRIGGER.setdefault(_row["trigger"], _row)
 MANY = ROWS[-1]            # a release of one module and four child modules
+WEEK = BY_TRIGGER["weekly_engineered"]
+WEEK_MERGED = [n for t in WEEK["must_state"]["themes"] for n in t["merged"]]
+WEEK_OPENED = [n for t in WEEK["must_state"]["themes"] for n in t["opened"]
+               if n not in WEEK_MERGED]
+_REL = BY_TRIGGER["published"]["must_state"]["released"][0]
+# what the record says beyond the rows: titles and changelog items
+VIEW = {"meta": {"owner": "Azure", "repo": "bicep-registry-modules"},
+        "prs": [{"number": n, "title": "fix: thing `{}`".format(n), "author": "person-a"}
+                for n in WEEK_MERGED + WEEK_OPENED]
+        + [{"number": 1, "title": "chore(deps): bump x", "author": "dependabot[bot]"}],
+        "module_changes": {"modules": [{"area": _REL["module"], "changelog": [
+            {"version": _REL["version"], "sections": [{"items": [
+                {"text": "Added `kind` to the rule."}, {"text": 'Has a "quote" inside.'},
+                {"text": "Second change."}]}]}]}]}}
+FACTS = sd.build_facts([VIEW])
 
 
 class TestText(unittest.TestCase):
@@ -31,7 +46,8 @@ class TestText(unittest.TestCase):
         for row in ROWS:
             for ch in ("x", "linkedin"):
                 with self.subTest(trigger=row["trigger"], channel=ch):
-                    text = sd.draft_text(row, ch, REPO, ["Bicep", "AzureVerifiedModules"])
+                    text = sd.draft_text(row, ch, REPO, ["Bicep", "AzureVerifiedModules"],
+                                         facts=FACTS)
                     self.assertTrue(text)
                     if ch == "x":
                         self.assertLessEqual(newsletter.x_length(text), newsletter.X_LIMIT)
@@ -83,7 +99,7 @@ class TestText(unittest.TestCase):
     def test_no_handle_is_ever_written(self):
         for row in ROWS:
             for ch in ("x", "linkedin"):
-                self.assertNotIn("@", sd.draft_text(row, ch, REPO))
+                self.assertNotIn("@", sd.draft_text(row, ch, REPO, facts=FACTS))
 
     def test_merged_without_a_module_quotes_the_title_and_names_the_repository(self):
         row = {"post_id": "story:o/r:train-pr-7", "kind": "story", "day": "2026-11-12",
@@ -144,6 +160,50 @@ class TestText(unittest.TestCase):
         self.assertEqual(sd.DEFAULTS["x_hashtags"], 2)
         with self.assertRaises(sd.SocialError):
             sd.social_settings({"social": {"notes_dir": "/n", "x_hashtags": -1}})
+
+    def test_published_says_what_changed_in_the_changelogs_words(self):
+        row = BY_TRIGGER["published"]
+        text = sd.draft_text(row, "linkedin", REPO, facts=FACTS)
+        # backticks dropped; an item holding a double quote cannot be quoted
+        self.assertIn('From its changelog: "Added kind to the rule." "Second change."', text)
+        self.assertNotIn("quote", text)
+        x = sd.draft_text(row, "x", REPO, facts=FACTS)
+        self.assertIn('From its changelog: "Added kind to the rule."', x)
+        self.assertNotIn("Second change", x)               # one item on X
+        self.assertNotIn("changelog", sd.draft_text(row, "x", REPO))   # none known
+
+    def test_weekly_names_what_people_merged_by_title(self):
+        text = sd.draft_text(WEEK, "linkedin", REPO, facts=FACTS)
+        first = WEEK_MERGED[0]
+        self.assertIn('Merged: "fix: thing {0}" (#{0})'.format(first), text)
+        self.assertIn(". Opened: ", text)
+        self.assertNotIn("bump x", text)
+        x = sd.draft_text(WEEK, "x", REPO, facts=FACTS)
+        self.assertEqual(x.count("(#"), 1)
+        self.assertNotIn("Opened", x)
+
+    def test_week_in_which_no_person_merged_anything_has_no_post(self):
+        self.assertIsNone(sd.draft_text(WEEK, "linkedin", REPO))        # no titles known
+        only_opened = json.loads(json.dumps(WEEK))
+        for theme in only_opened["must_state"]["themes"]:
+            theme["merged"] = []
+        self.assertIsNone(sd.draft_text(only_opened, "linkedin", REPO, facts=FACTS))
+        bots = sd.build_facts([{"meta": VIEW["meta"], "prs": [
+            {"number": n, "title": "chore(deps): bump", "author": "dependabot[bot]"}
+            for n in WEEK_MERGED]}])
+        self.assertIsNone(sd.draft_text(WEEK, "x", REPO, facts=bots))
+
+    def test_an_ownership_pattern_is_not_a_module(self):
+        row = json.loads(json.dumps(BY_TRIGGER["owner_added"]))
+        row["must_state"]["module"] = "*"
+        row["must_state"]["modules"] = []
+        self.assertIsNone(sd.draft_text(row, "x", REPO))
+
+    def test_proposed_module_carries_its_description(self):
+        row = BY_TRIGGER["new_module_proposed"]
+        desc = row["must_state"]["info"]["description"]
+        self.assertIn('Its description: "{}"'.format(desc),
+                      sd.draft_text(row, "linkedin", REPO))
 
     def test_unknown_kind_has_no_text(self):
         row = dict(BY_TRIGGER["published"], trigger="something_new")
@@ -254,7 +314,7 @@ class TestDraftStream(unittest.TestCase):
                      BY_TRIGGER["weekly_engineered"]]
         view = os.path.join(self.tmp, "view.json")
         with open(view, "w") as fh:
-            json.dump({"meta": {}}, fh)
+            json.dump(VIEW, fh)
         self.build = lambda *a, **k: [(view, REPO)]
         cands = {"posts": [r for r in self.rows if r["kind"] != "weekly"],
                  "weekly": [r for r in self.rows if r["kind"] == "weekly"], "excluded": []}
@@ -344,6 +404,16 @@ class TestDraftStream(unittest.TestCase):
         self.raw["social"]["skip_kinds"] = []
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 2)
         self.assertEqual(len([n for n in self._notes() if "train-pr-7" in n]), 2)
+
+    def test_a_post_with_nothing_to_tell_gets_no_note_and_is_not_tried_again(self):
+        for theme in WEEK["must_state"]["themes"]:
+            self.addCleanup(theme.__setitem__, "merged", list(theme["merged"]))
+            theme["merged"] = []
+        self.assertEqual(self._run("2026-10-31", since="2026-10-01"),
+                         2 * (len(self.rows) - 1))
+        self.assertFalse([n for n in self._notes() if "weekly" in n])
+        with open(os.path.join(self.ws, "s1", "social", "drafted.json")) as fh:
+            self.assertIn(WEEK["post_id"], json.load(fh)["posts"])
 
     def test_disabled_stream_and_no_settings_draft_nothing(self):
         self.raw["streams"][0]["social"] = {"enabled": False}

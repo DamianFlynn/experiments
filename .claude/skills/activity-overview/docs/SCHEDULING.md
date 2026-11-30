@@ -964,9 +964,21 @@ stands. Everything else is a property: `type: draft-post`, `status: draft`, `cha
 | `failed` | it does not; `check_problems` lists why (for example a release of twenty versions that cannot fit one post) |
 | `not_written` | this step has no sentence for that kind of post; the note carries the facts instead |
 
+**What a text tells.** A fixed sentence alone says that something happened, not what. So
+each text also carries the record's own words, as quotes, as far as the channel's length
+allows: a published version quotes its changelog items (one on X, up to four on LinkedIn);
+a proposed module quotes its description; a breaking change declared in an open pull request
+quotes the declared items; the weekly post names the pull requests people merged by title
+(one on X, up to eight on LinkedIn, then those opened). A text that cannot be quoted as it
+stands (it holds a double quote) is left out.
+
+**Posts with nothing to tell get no note.** A week in which no person merged anything
+(only automation's dependency updates, or only opened work) has no weekly post. An
+ownership change on a pattern (`*`) is not a module and has no post.
+
 People are named by display name only, where the outline row gives one; no handle is ever
-written. The texts are plain and short on purpose: they state the facts and the link, and
-leave the telling to the owner or the voice pass.
+written. The texts stay plain: the facts, the record's words and the link. Telling a story
+in full is still the written step (`reference/social.md`).
 
 ```bash
 python3 social_drafts.py --streams streams.json --dry-run            # list, write no note
