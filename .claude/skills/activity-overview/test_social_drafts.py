@@ -237,6 +237,131 @@ class TestText(unittest.TestCase):
         self.assertEqual(sd.long_date("2026-10-06T11:19:12Z"), "6 October 2026")
 
 
+class TestWholeWeeks(unittest.TestCase):
+    """A week cut by a month's first day is told whole, Monday to Sunday."""
+
+    @staticmethod
+    def _week(week, frm, to, themes, pending=None, patches=(), repo="o/r"):
+        y, w = week.split("-W")
+        sunday = datetime.date.fromisocalendar(int(y), int(w), 7).isoformat()
+        ms = {"week": week, "covers_from": frm, "covers_to": to, "themes": themes,
+              "closures_not_posted": [], "patch_releases": list(patches)}
+        if pending:
+            ms["pending"] = pending
+        return {"post_id": "weekly:{}:{}".format(repo, week), "kind": "weekly",
+                "trigger": "weekly_engineered", "day": sunday, "repo": None,
+                "must_state": ms}
+
+    def setUp(self):
+        # 2026-W44 is Monday 26 October to Sunday 1 November
+        self.lo = datetime.date(2026, 11, 1)
+        self.october = self._week("2026-W44", "2026-10-26", "2026-10-31", [
+            {"theme": "ci", "title_hint": "CI", "merged": [1, 2], "opened": [3]},
+            {"theme": "docs", "title_hint": "Docs", "merged": [4], "opened": []}],
+            pending="the view's coverage ends 2026-10-31; the week ends 2026-11-01",
+            patches=[{"tag": "v1.0.1", "date": "2026-10-27"}])
+        self.november = self._week("2026-W44", "2026-11-01", "2026-11-01", [
+            {"theme": "ci", "title_hint": "CI", "merged": [3], "opened": [5]}],
+            patches=[{"tag": "v1.0.2", "date": "2026-11-01"}])
+        self.view = {"meta": {"owner": "o", "repo": "r",
+                              "period": {"from": "2026-11-01", "to": "2026-11-30"}}}
+
+    def test_the_cut_week_covers_monday_to_sunday_with_both_months_work(self):
+        rows, wide = sd.whole_weeks([self.november], self.lo, [self.october], [self.view])
+        self.assertEqual(wide, {self.november["post_id"]})
+        ms = rows[0]["must_state"]
+        self.assertEqual((ms["covers_from"], ms["covers_to"]), ("2026-10-26", "2026-11-01"))
+        self.assertEqual(rows[0]["day"], "2026-11-01")
+        self.assertNotIn("pending", ms)
+        ci = next(t for t in ms["themes"] if t["theme"] == "ci")
+        self.assertEqual((ci["merged"], ci["opened"]), ([1, 2, 3], [3, 5]))
+        self.assertEqual([t["theme"] for t in ms["themes"]], ["ci", "docs"])
+        self.assertEqual([r["tag"] for r in ms["patch_releases"]], ["v1.0.1", "v1.0.2"])
+        # the rows given are not changed
+        self.assertEqual(self.november["must_state"]["covers_from"], "2026-11-01")
+
+    def test_a_cut_week_with_nothing_in_the_earlier_month_still_starts_on_monday(self):
+        rows, wide = sd.whole_weeks([self.november], self.lo, [], [self.view])
+        self.assertEqual(rows[0]["must_state"]["covers_from"], "2026-10-26")
+        self.assertEqual(wide, {self.november["post_id"]})
+
+    def test_without_the_earlier_month_the_row_is_left_as_the_view_has_it(self):
+        rows, wide = sd.whole_weeks([self.november], self.lo, None, [self.view])
+        self.assertEqual(rows, [self.november])
+        self.assertEqual(wide, set())
+
+    def test_a_week_only_the_earlier_month_has_work_in_is_taken_over(self):
+        rows, wide = sd.whole_weeks([], self.lo, [self.october], [self.view])
+        self.assertEqual(len(rows), 1)
+        ms = rows[0]["must_state"]
+        self.assertEqual((ms["covers_from"], ms["covers_to"]), ("2026-10-26", "2026-11-01"))
+        self.assertNotIn("pending", ms)
+        self.assertEqual(wide, {self.october["post_id"]})
+
+    def test_a_week_is_not_taken_over_before_the_coverage_reaches_its_sunday(self):
+        self.view["meta"]["period"] = {"from": "2026-11-01", "to": "2026-10-31"}
+        rows, _wide = sd.whole_weeks([], self.lo, [self.october], [self.view])
+        self.assertEqual(rows, [])
+
+    def test_weeks_inside_either_month_are_left_alone(self):
+        inside = self._week("2026-W45", "2026-11-02", "2026-11-08", [
+            {"theme": "ci", "title_hint": "CI", "merged": [9], "opened": []}])
+        earlier = self._week("2026-W43", "2026-10-19", "2026-10-25", [
+            {"theme": "ci", "title_hint": "CI", "merged": [8], "opened": []}])
+        rows, wide = sd.whole_weeks([inside], self.lo, [earlier], [self.view])
+        self.assertEqual(rows, [inside])
+        self.assertEqual(wide, set())
+
+    def test_the_stream_run_drafts_the_whole_week_and_checks_it_on_both_months(self):
+        tmp = tempfile.mkdtemp(prefix="ao-weeks-")
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        ws, notes = os.path.join(tmp, "ws"), os.path.join(tmp, "notes")
+        os.makedirs(os.path.join(ws, "s1", "stores"))
+        paths = {}
+        for month in ("2026-10", "2026-11"):
+            open(os.path.join(ws, "s1", "stores", month + ".db"), "w").close()
+            paths[month] = os.path.join(tmp, month + ".json")
+            with open(paths[month], "w") as fh:
+                json.dump({"meta": {"owner": "o", "repo": "r", "month": month},
+                           "prs": [{"number": n, "title": "fix: thing {}".format(n),
+                                    "author": "person-a"} for n in (
+                                        (1, 2, 4) if month == "2026-10" else (3, 5))]}, fh)
+        cands = {"2026-10": {"posts": [], "weekly": [self.october], "excluded": []},
+                 "2026-11": {"posts": [], "weekly": [self.november], "excluded": []}}
+        seen = []
+
+        def check(views, text, registry=None, candidates=None):
+            seen.append((sorted(v["meta"]["month"] for v in views), candidates))
+            return {"posts": [{"post_id": m.group(1), "channel": m.group(2),
+                               "day": m.group(3), "length": 10, "ok": True}
+                              for m in newsletter._POST_RE.finditer(text)]}
+        for name, repl in (("social_candidates",
+                            lambda views, **k: cands[views[0]["meta"]["month"]]),
+                           ("join_members", lambda views: views), ("check_posts", check)):
+            p = mock.patch.object(newsletter, name, repl)
+            p.start()
+            self.addCleanup(p.stop)
+        cfg = {"workspace": ws, "people": os.path.join(ws, "people.json")}
+        stream = {"id": "s1", "title": "Stream One", "kind": "repo", "owner": "o",
+                  "repo": "r", "enabled": True}
+        raw = {"social": {"notes_dir": notes, "owner": "[[me]]"}, "streams": [{"id": "s1"}]}
+        written = sd.draft_stream(
+            cfg, raw, stream, datetime.date(2026, 11, 2), log=lambda _m: None,
+            build=lambda _c, _s, _store, lo, _hi: [(paths[lo.isoformat()[:7]], "o/r")])
+        self.assertEqual(written, 2)
+        folder = os.path.join(notes, "s1-2026-11", "posts")      # the Sunday's month
+        names = sorted(os.listdir(folder))
+        self.assertEqual(len(names), 2)
+        with open(os.path.join(folder, [n for n in names if "linkedin" in n][0])) as fh:
+            note = fh.read()
+        self.assertIn("26 October 2026 to 1 November 2026", note)
+        for number in (1, 2, 3, 4):
+            self.assertIn("(#{})".format(number), note)
+        self.assertEqual(seen[-1][0], ["2026-10", "2026-11"])
+        row = seen[-1][1]["weekly"][0]
+        self.assertEqual(row["must_state"]["covers_from"], "2026-10-26")
+
+
 class TestSettings(unittest.TestCase):
     RAW = {"social": {"notes_dir": "/n", "owner": "[[me]]", "hashtags": ["A"]},
            "streams": [{"id": "s1"}, {"id": "s2", "social": {"hashtags": ["B"],

@@ -978,6 +978,14 @@ patch releases that follow a release of the same line have none), written from t
 weekly post, which names the week's merged work by title and its patch releases, since the
 single-merge posts are in `skip_kinds`.
 
+**A weekly post covers a whole week**, Monday to Sunday. A store holds one month, so a
+month's view cuts the week its first day falls in (1 November 2026 is a Sunday: that view's
+week 44 is one day). The step joins the earlier days from the month before's store, and the
+post goes with the month its Sunday is in. A week in which only the earlier month had work
+is taken over once the later month's coverage reaches its Sunday. Such a post is checked
+against both months' views. When the month before has no store, the cut week keeps the days
+the view has and says so in its dates.
+
 **Posts with nothing to tell get no note.** A week in which no person merged anything
 (only automation's dependency updates, or only opened work) has no weekly post. An
 ownership change on a pattern (`*`) is not a module and has no post.
