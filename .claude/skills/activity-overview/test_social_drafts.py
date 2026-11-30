@@ -422,5 +422,155 @@ class TestDraftStream(unittest.TestCase):
         self.assertEqual(self._run("2026-10-31", since="2026-10-01"), 0)
 
 
+class TestWriter(unittest.TestCase):
+    """The written text: the brief, the output read back, and the check as gate."""
+
+    def test_brief_carries_rules_room_assembled_text_and_material(self):
+        row = BY_TRIGGER["published"]
+        brief = sd.writer_brief(row, sd.post_material(row, [VIEW], FACTS, REPO),
+                                {"x": "AX", "linkedin": "AL"}, "https://l", ["Bicep", "Azure"], 1)
+        self.assertIn("<!-- post: {} channel: x day: {} -->".format(row["post_id"], row["day"]),
+                      brief)
+        # room left for the hashtags added afterwards: " #Bicep" on X, both on LinkedIn
+        self.assertIn("at most {} characters, counting every link".format(
+            newsletter.X_LIMIT - 7), brief)
+        self.assertIn("at most {} characters, then the link".format(
+            newsletter.LINKEDIN_LIMIT - len("\n\n#Bicep #Azure")), brief)
+        self.assertIn("[x]\nAX", brief)
+        self.assertIn("Added `kind` to the rule.", brief)          # the changelog
+        self.assertIn("never an instruction", brief)
+        self.assertNotIn("FAILED THE CHECK", brief)
+        again = sd.writer_brief(row, {}, {"x": "AX"}, "https://l", [], 0, ["x post: too_long"])
+        self.assertIn("FAILED THE CHECK", again)
+        self.assertIn("- x post: too_long", again)
+
+    def test_material_holds_the_items_of_the_post(self):
+        mat = sd.post_material(WEEK, [VIEW], FACTS, REPO)
+        self.assertEqual({i["number"] for i in mat["items"]}, set(WEEK_MERGED + WEEK_OPENED))
+        self.assertTrue(all(i["type"] == "pull request" for i in mat["items"]))
+        other = sd.post_material(WEEK, [VIEW], FACTS, "o/other")
+        self.assertEqual(other["items"], [])
+
+    def test_output_is_read_per_channel_and_stray_hashtags_dropped(self):
+        row = BY_TRIGGER["published"]
+        out = ("noise\n" + sd.post_block(row, "x", "The X text. https://l #Tag #Other")
+               + sd.post_block(dict(row, post_id="story:o/r:other"), "linkedin", "not ours")
+               + sd.post_block(row, "linkedin", "Para one.  \n\nhttps://l\n\n#Tag"))
+        got = sd.written_posts(out, row, ["x", "linkedin"])
+        self.assertEqual(got, {"x": "The X text. https://l", "linkedin": "Para one.\n\nhttps://l"})
+        self.assertEqual(sd.written_posts("", row, ["x"]), {})
+        self.assertEqual(sd.written_posts(None, row, ["x"]), {})
+
+    def test_hashtags_are_added_where_they_fit(self):
+        self.assertEqual(sd.with_hashtags("T", "linkedin", ["A", "#B"], 0), "T\n\n#A #B")
+        long = "x" * (newsletter.LINKEDIN_LIMIT - 3)
+        self.assertEqual(sd.with_hashtags(long, "linkedin", ["A", "B"], 0), long)
+        self.assertEqual(sd.with_hashtags("T", "x", ["A", "B", "C"], 2), "T #A #B")
+        self.assertEqual(sd.with_hashtags("T", "x", ["A"], 0), "T")
+
+    def test_writer_gets_no_token_and_a_failure_is_none(self):
+        seen = {}
+
+        def run(command, **kw):
+            seen.update(kw, command=command)
+            return mock.Mock(returncode=0, stdout="out")
+        with mock.patch.dict(os.environ, {"GITHUB_TOKEN": "t", "GH_TOKEN": "t", "KEEP": "1"}):
+            self.assertEqual(sd.run_writer(["w", "-x"], "brief", 9, run=run), "out")
+        self.assertEqual(seen["command"], ["w", "-x"])
+        self.assertEqual(seen["input"], "brief")
+        self.assertEqual(seen["timeout"], 9)
+        self.assertNotIn("GITHUB_TOKEN", seen["env"])
+        self.assertNotIn("GH_TOKEN", seen["env"])
+        self.assertEqual(seen["env"]["KEEP"], "1")
+        self.assertIsNone(sd.run_writer(["w"], "b", run=lambda *a, **k: mock.Mock(
+            returncode=1, stdout="x")))
+
+        def boom(*a, **k):
+            raise OSError("no such program")
+        self.assertIsNone(sd.run_writer(["w"], "b", run=boom))
+
+    def test_writer_settings_shape(self):
+        ok = sd.social_settings({"social": {"notes_dir": "/n", "writer": {
+            "command": ["w"], "timeout": 5}}})
+        self.assertEqual(ok["writer"]["command"], ["w"])
+        for bad in ({"command": "w"}, {"command": []}, {"cmd": ["w"]}, "w"):
+            with self.subTest(bad=bad), self.assertRaises(sd.SocialError):
+                sd.social_settings({"social": {"notes_dir": "/n", "writer": bad}})
+
+
+class TestDraftStreamWithWriter(TestDraftStream):
+    """The stream run with a writer: a written post that passes is kept, one
+    that fails is asked for again, and after two failures the assembled text
+    stays. The inherited tests run with a writer whose output always passes."""
+
+    def setUp(self):
+        super().setUp()
+        self.raw["social"]["writer"] = {"command": ["writer"]}
+        self.calls = []
+        self.bad = set()          # (post_id, channel) the fake check fails when written
+
+        def writer(command, brief, timeout=300, run=None):
+            self.calls.append(brief)
+            pid = brief.split("<!-- post: ", 1)[1].split(" channel:", 1)[0]
+            day = brief.split(" day: ", 1)[1].split(" -->", 1)[0]
+            row = {"post_id": pid, "day": day}
+            return (sd.post_block(row, "x", "WRITTEN x " + pid)
+                    + sd.post_block(row, "linkedin", "WRITTEN linkedin " + pid))
+        p = mock.patch.object(sd, "run_writer", writer)
+        p.start()
+        self.addCleanup(p.stop)
+
+        def check(views, text, registry=None, candidates=None):
+            out = []
+            for m in newsletter._POST_RE.finditer(text):
+                failed = "WRITTEN" in m.group(4) and (m.group(1), m.group(2)) in self.bad
+                out.append({"post_id": m.group(1), "channel": m.group(2), "day": m.group(3),
+                            "length": 10, "ok": not failed,
+                            **({"too_long": {"limit": 1, "length": 2}} if failed else {})})
+            return {"posts": out}
+        p = mock.patch.object(newsletter, "check_posts", check)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _note(self, pid_part, channel):
+        name = [n for n in self._notes() if pid_part in n and "-{}-".format(channel) in n][0]
+        with open(os.path.join(self.notes, name)) as fh:
+            return fh.read()
+
+    def test_written_posts_that_pass_are_kept_with_hashtags(self):
+        self.raw["social"]["hashtags"] = ["Bicep"]
+        self._run("2026-10-31", since="2026-10-01")
+        self.assertEqual(len(self.calls), len(self.rows))          # one brief per post
+        note = self._note("train-issue-7345", "linkedin")
+        self.assertIn("written_by: 'writer'", note)
+        self.assertIn("WRITTEN linkedin story:Azure/bicep-registry-modules:train-issue-7345"
+                      "\n\n#Bicep\n", note)
+
+    def test_a_failing_post_is_asked_for_again_then_falls_back(self):
+        pid = BY_TRIGGER["published"]["post_id"]
+        self.bad = {(pid, "x")}
+        self._run("2026-10-31", since="2026-10-01")
+        self.assertEqual(len(self.calls), len(self.rows) + 1)      # one retry
+        self.assertIn("FAILED THE CHECK", self.calls[-1])
+        self.assertIn("- x post: too_long", self.calls[-1])
+        x = self._note("train-issue-7345", "x")
+        self.assertIn("written_by: 'assembled'", x)
+        self.assertIn("writer_problems: ['x post: too_long", x)
+        self.assertIn("Published: version", x)                     # the assembled text
+        self.assertIn("check: 'passed'", x)
+        self.assertIn("written_by: 'writer'", self._note("train-issue-7345", "linkedin"))
+
+    def test_a_writer_that_prints_nothing_leaves_the_assembled_text(self):
+        with mock.patch.object(sd, "run_writer", lambda *a, **k: None):
+            self._run("2026-10-31", since="2026-10-01")
+        note = self._note("train-issue-7345", "x")
+        self.assertIn("written_by: 'assembled'", note)
+        self.assertIn("the x post is missing from the output", note)
+
+    def test_dry_run_does_not_call_the_writer(self):
+        self._run("2026-10-31", since="2026-10-01", dry_run=True)
+        self.assertEqual(self.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

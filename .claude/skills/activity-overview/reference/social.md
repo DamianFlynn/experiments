@@ -202,9 +202,10 @@ listed fact changed.
 ## Nightly drafts
 
 `social_drafts.py` writes the day's posts as draft notes after the scheduled gather, with a
-fixed neutral sentence per kind of post, checked by the rules above
-(`docs/SCHEDULING.md` §13b). Those notes are the starting text for the owner and the voice
-pass; a post told in full is still written from the story's slice.
+fixed neutral sentence per kind of post plus the record's own words, checked by the rules
+above (`docs/SCHEDULING.md` §13b). With a writer configured there, each post is written
+from the item's record and passes the same check before it replaces the assembled text.
+Those notes are the starting text for the owner and the voice pass.
 
 ## What the posting step will need
 
