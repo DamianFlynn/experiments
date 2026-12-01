@@ -1843,6 +1843,9 @@ class TestAppRuns(AppCase):
         self.assertEqual(len(gather_tokens), 2)                 # carried days + month
         self.assertEqual(len(set(gather_tokens)), 2)            # one token each
         self.assertTrue(all(t.startswith(APP_TOKEN_PREFIX) for t in gather_tokens))
+        # each gather is told where to mint a replacement when the hour runs out
+        self.assertEqual({env.get("ACTIVITY_TOKEN_SOURCE") for argv, env in runner.calls
+                          if argv[1].endswith("gather.py")}, {os.path.abspath(path)})
         for argv, env in runner.calls:
             self.assertNotIn("GH_TOKEN", env)
             if argv[1].endswith("validate.py"):
@@ -1927,6 +1930,22 @@ class TestAppRuns(AppCase):
         code, _out, _err = self.run_cli(["run", "--streams", path], runner=runner)
         self.assertEqual(code, 1)
         self.assertEqual(len([a for a, _e in runner.calls if a[1].endswith("gather.py")]), 1)
+
+    def test_the_personal_token_path_names_no_source(self):
+        runner = Runner()
+        path = streams_file(self.tmp)
+        self.run_cli(["run", "--streams", path], runner=runner)
+        self.assertTrue(runner.calls)
+        for _argv, env in runner.calls:
+            self.assertNotIn("ACTIVITY_TOKEN_SOURCE", env)
+
+    def test_gather_mints_from_the_streams_file(self):
+        import gather
+        path = self.app_cfg()
+        with mock.patch.object(schedule.AppTokens, "mint",
+                               return_value={"token": APP_TOKEN_PREFIX + "x"}) as mint:
+            self.assertEqual(gather._mint_from_streams(path), APP_TOKEN_PREFIX + "x")
+        mint.assert_called_once_with()
 
     def test_a_gather_that_outlives_the_hour_says_so(self):
         clock = FakeClock()

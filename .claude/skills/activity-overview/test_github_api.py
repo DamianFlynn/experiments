@@ -479,5 +479,170 @@ class TestEnvKnobs(unittest.TestCase):
                 os.path.abspath(__file__)), env=env, capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+
+class BearerOpener(FakeOpener):
+    """A FakeOpener that notes the Authorization header as each request is
+    sent (the same request object is sent again with the new token)."""
+
+    def __init__(self, script):
+        super().__init__(script)
+        self.bearers = []
+
+    def open(self, req, timeout=None):
+        self.bearers.append(req.get_header("Authorization"))
+        return super().open(req, timeout)
+
+
+class TestTokenRefresh(unittest.TestCase):
+    """A token that expires mid-gather is replaced once the scheduler names a
+    source (ACTIVITY_TOKEN_SOURCE); without one a 401 fails fast as before."""
+    NEW = "ghs_NEWTOKEN456"
+
+    def setUp(self):
+        gather._reset_token_state()
+        self.addCleanup(gather._reset_token_state)
+        self.minted = []
+        self.now = [1000.0]
+
+    def mint(self, path):
+        self.minted.append(path)
+        return "{}{}".format(self.NEW, len(self.minted))
+
+    def get(self, opener, source="/ws/streams.json", mint=None, token=TOKEN, url=URL):
+        env = {"GITHUB_TOKEN": TOKEN}
+        if source:
+            env[gather.TOKEN_SOURCE_ENV] = source
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(gather, "_mint_from_streams", mint or self.mint), \
+                contextlib.redirect_stderr(err):
+            self.env_after = None
+            try:
+                out = gather.http_get_json(url, token, opener=opener, sleep=FakeSleep(),
+                                           clock=lambda: self.now[0])
+            finally:
+                self.env_after = os.environ.get("GITHUB_TOKEN")
+        return out, err.getvalue()
+
+    def bearers(self, opener):
+        return opener.bearers
+
+    def test_without_a_source_a_401_fails_fast(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials")])
+        with self.assertRaises(SystemExit) as ctx:
+            self.get(op, source=None)
+        self.assertIn("401", str(ctx.exception))
+        self.assertEqual(len(op.calls), 1)
+        self.assertEqual(self.minted, [])
+
+    def test_a_refused_token_is_replaced_and_the_request_repeated(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials"), _Resp([5])])
+        (body, _nxt), err = self.get(op)
+        self.assertEqual(body, [5])
+        self.assertEqual(self.minted, ["/ws/streams.json"])
+        self.assertEqual(self.bearers(op), ["Bearer " + TOKEN, "Bearer " + self.NEW + "1"])
+        self.assertIn("a new installation token was minted", err)
+        self.assertEqual(self.env_after, self.NEW + "1")     # for git's helper
+
+    def test_no_token_is_written_to_stderr(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials"), _Resp([5])])
+        _out, err = self.get(op)
+        self.assertNotIn(TOKEN, err)
+        self.assertNotIn(self.NEW, err)
+
+    def test_later_requests_send_the_new_token_without_another_mint(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials"), _Resp([5]), _Resp([6])])
+        self.get(op)
+        (body, _nxt), _err = self.get(op)       # a caller still holding the old token
+        self.assertEqual(body, [6])
+        self.assertEqual(self.bearers(op)[-1], "Bearer " + self.NEW + "1")
+        self.assertEqual(len(self.minted), 1)
+
+    def test_a_request_already_in_flight_reuses_the_new_token(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials"), _Resp([5])])
+        self.get(op)
+        self.assertEqual(gather.refresh_token(TOKEN, lambda: self.now[0], self.mint,
+                                              {gather.TOKEN_SOURCE_ENV: "/ws/s.json"}),
+                         self.NEW + "1")
+        self.assertEqual(len(self.minted), 1)
+
+    def test_a_new_token_refused_at_once_is_a_real_refusal(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials"),
+                         _http_error(URL, 401, "Bad credentials")])
+        with self.assertRaises(SystemExit) as ctx:
+            self.get(op)
+        self.assertIn("401", str(ctx.exception))
+        self.assertEqual(len(self.minted), 1)
+        self.assertEqual(len(op.calls), 2)
+
+    def test_each_hour_gets_its_own_token(self):
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials"), _Resp([1]),
+                         _http_error(URL, 401, "Bad credentials"), _Resp([2])])
+        self.get(op)
+        self.now[0] += 3600
+        (body, _nxt), _err = self.get(op)
+        self.assertEqual(body, [2])
+        self.assertEqual(self.bearers(op)[-1], "Bearer " + self.NEW + "2")
+        self.assertEqual(len(self.minted), 2)
+
+    def test_the_number_of_new_tokens_is_bounded(self):
+        script = []
+        for _ in range(gather.TOKEN_REFRESH_MAX):
+            script += [_http_error(URL, 401, "Bad credentials"), _Resp([1])]
+        script.append(_http_error(URL, 401, "Bad credentials"))
+        op = BearerOpener(script)
+        for _ in range(gather.TOKEN_REFRESH_MAX):
+            self.get(op)
+            self.now[0] += 3600
+        with self.assertRaises(SystemExit):
+            self.get(op)
+        self.assertEqual(len(self.minted), gather.TOKEN_REFRESH_MAX)
+
+    def test_a_failed_mint_keeps_the_401_and_says_why(self):
+        def broken(path):
+            raise RuntimeError("no key")
+        op = BearerOpener([_http_error(URL, 401, "Bad credentials")])
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as ctx, contextlib.redirect_stderr(err), \
+                mock.patch.dict(os.environ, {gather.TOKEN_SOURCE_ENV: "/ws/s.json"}), \
+                mock.patch.object(gather, "_mint_from_streams", broken):
+            gather.http_get_json(URL, TOKEN, opener=op, sleep=FakeSleep(),
+                                 clock=lambda: 1000.0)
+        self.assertIn("401", str(ctx.exception))
+        self.assertIn("could not be minted from /ws/s.json: RuntimeError: no key",
+                      err.getvalue())
+        self.assertNotIn(TOKEN, err.getvalue())
+
+    def test_a_401_from_another_host_mints_nothing(self):
+        other = "https://objects.example.net/logs.zip"
+        op = BearerOpener([_http_error(other, 401, "denied")])
+        with self.assertRaises(SystemExit):
+            self.get(op)
+        self.assertEqual(self.minted, [])
+
+    def test_graphql_is_covered_too(self):
+        op = BearerOpener([_http_error(gather.GRAPHQL_URL, 401, "Bad credentials"),
+                         _Resp({"data": {"ok": 1}})])
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {gather.TOKEN_SOURCE_ENV: "/ws/s.json"}), \
+                mock.patch.object(gather, "_mint_from_streams", self.mint), \
+                contextlib.redirect_stderr(err):
+            data = gather.graphql_post(TOKEN, "query { ok }", opener=op,
+                                       sleep=FakeSleep(), clock=lambda: 1000.0)
+        self.assertEqual(data, {"ok": 1})
+        self.assertEqual(self.bearers(op)[-1], "Bearer " + self.NEW + "1")
+
+    def test_the_source_must_use_the_app_route(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "streams.json")
+            with open(path, "w") as fh:
+                json.dump({"version": 1, "workspace": tmp,
+                           "token": {"store": "keychain"}, "streams": [
+                               {"id": "d", "kind": "repo", "owner": "o", "repo": "r"}]}, fh)
+            with self.assertRaises(ValueError):
+                gather._mint_from_streams(path)
+
+
 if __name__ == "__main__":
     unittest.main()
