@@ -1005,6 +1005,9 @@ def run_window(cfg, stream, win, log, env, run=run_subprocess, now=utc_now,
                     step_env = dict(env)
                     step_env.pop("GH_TOKEN", None)
                     step_env["GITHUB_TOKEN"] = minted["token"]
+                    # gather mints its own replacement when this one's hour
+                    # runs out mid-gather (it reads the token block here)
+                    step_env["ACTIVITY_TOKEN_SOURCE"] = cfg["path"]
                     attempt["token"] = {"kind": "app",
                                         "minted": (attempt.get("token") or {}).get(
                                             "minted", 0) + 1,
@@ -1042,8 +1045,8 @@ def run_window(cfg, stream, win, log, env, run=run_subprocess, now=utc_now,
                 auth = auth_failure(err)
                 if auth and token_source is not None and took >= 55 * 60:
                     auth += ("; the gather ran {:.0f} minutes, longer than the "
-                             "installation token's hour (docs/SCHEDULING.md 7)".format(
-                                 took / 60))
+                             "installation token's hour, and no replacement token "
+                             "worked (docs/SCHEDULING.md 7)".format(took / 60))
                 attempt["auth_error"] = auth
                 return attempt
         vargv = validate_argv(stream, tmp, project)

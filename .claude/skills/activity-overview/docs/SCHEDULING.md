@@ -517,23 +517,32 @@ to. Nothing about the location is fixed in a wrapper. Each wrapper handles all t
 mode-600 file `token.env_file`). If `token renew` is pointed elsewhere with `--store` or
 `--env-file`, it warns that the wrappers will not look there until the streams file says so.
 
-**Gathers longer than the hour.** The token's hour starts just before its gather starts.
-- *Single repository.* The monorepo's month takes about 29 minutes, so it fits with room to
-  spare.
-- *Manifest streams* (AVM Terraform, the landing-zone groups) run all their members in one
-  gather process and may run longer. gather reads its token once, so it cannot switch
-  tokens mid-run. The runner instead uses gather's own `--resume`: when a manifest gather
-  ends with some members failed (those reached after the hour fail with 401), the runner
-  runs `gather --manifest … --resume` with a **fresh** token. `--resume` re-gathers only
-  the members that are not `ok` for the window, with the whole member list for
-  cross-repository links. It repeats while each pass leaves fewer members failed, up to 4
-  passes, all on the same working copy, then validates and swaps as usual.
-- *The limit.* A single repository or a single manifest member that by itself needs more
-  than an hour still fails. Its attempt is `gather_failed` with
+**Gathers longer than the hour.** The token's hour starts just before its gather starts,
+and a long month can need more (AVM Bicep's September 2026 took 64 minutes before its
+last requests).
+- *A new token mid-gather.* The runner names the streams file to each gather in
+  `ACTIVITY_TOKEN_SOURCE`. When GitHub answers 401 to a request that carried the token,
+  gather mints a new installation token from that file's token block, in its own process
+  (no token is printed, piped or put on a command line), sends every later request with
+  it, and repeats the refused request. stderr gets one line: `note: GitHub refused the
+  token (401); a new installation token was minted (new token N/12) and the request is
+  repeated`. This covers single repositories and manifest members alike.
+- *Bounds.* At most 12 new tokens per gather process. A token refused within 60 seconds of
+  being minted is a real refusal (wrong app, revoked installation), not an expiry: the
+  gather then fails as before. If the mint itself fails, stderr says why (never with a
+  token) and the 401 stands.
+- *Only the app route.* With a personal token the variable is not set and a 401 fails
+  fast: there is nothing to mint.
+- *Manifest streams* (AVM Terraform, the landing-zone groups) keep the runner's
+  `--resume` as a second line: when a manifest gather still ends with some members
+  failed, the runner runs `gather --manifest … --resume` with a **fresh** token.
+  `--resume` re-gathers only the members that are not `ok` for the window, with the whole
+  member list for cross-repository links. It repeats while each pass leaves fewer members
+  failed, up to 4 passes, all on the same working copy, then validates and swaps as usual.
+- *When it still fails.* The attempt is `gather_failed` with
   `auth_error: GitHub refused the token (401…); the gather ran N minutes, longer than the
-  installation token's hour`, and the store stays as it was. Making gather re-read a
-  token on a 401 would lift that limit, but it is a change to gather's HTTP layer and is
-  not made here. If it is ever needed, use the personal token for that stream's run.
+  installation token's hour, and no replacement token worked`, and the store stays as it
+  was. Run `schedule.py token app-check` to see what the app answers.
 
 **Status.** The run's roll-up records `token_kind: app` and a `token` entry from one mint at
 the start: app / client id, installation id, account, the token's expiry, permissions (all

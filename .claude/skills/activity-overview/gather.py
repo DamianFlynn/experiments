@@ -7403,11 +7403,102 @@ def _default_opener():
     return urllib.request.build_opener(_GitHubRedirectHandler)
 
 
+# --- A token that expires mid-gather -----------------------------------------
+#
+# An installation token lasts one hour and a long month can need more. The
+# scheduler names its streams file in ACTIVITY_TOKEN_SOURCE; when GitHub then
+# answers 401 to a request that carried the token, gather mints a new one from
+# that file's token block (in this process: no token crosses a pipe or a
+# command line), swaps it in for every later request, and repeats the refused
+# request. Without the variable nothing changes: a 401 fails fast as before.
+# Bounds: at most TOKEN_REFRESH_MAX new tokens per process, and a token
+# refused within TOKEN_REFRESH_MIN_AGE seconds of being minted is a real
+# refusal (wrong app, revoked installation), not an expiry.
+
+TOKEN_SOURCE_ENV = "ACTIVITY_TOKEN_SOURCE"
+TOKEN_REFRESH_MAX = 12
+TOKEN_REFRESH_MIN_AGE = 60
+_TOKEN_ENV_NAMES = ("GITHUB_TOKEN", "GH_TOKEN")
+_token_lock = threading.Lock()
+_token_state = {"latest": None, "stale": set(), "refreshes": 0, "at": None}
+
+
+def _reset_token_state():
+    with _token_lock:
+        _token_state.update(latest=None, stale=set(), refreshes=0, at=None)
+
+
+def _current_token(token):
+    """The token to send in place of `token`: the newest one once `token` (or
+    a later replacement of it) was refreshed, else `token` itself."""
+    if token in _token_state["stale"]:
+        return _token_state["latest"]
+    return token
+
+
+def _mint_from_streams(path):
+    """A new installation token from the streams file's token block."""
+    import schedule
+    settings = schedule.token_settings(schedule.load_streams(path))
+    if settings["store"] != "app":
+        raise ValueError("the streams file's token.store is not 'app'")
+    return schedule.AppTokens(settings).mint()["token"]
+
+
+def refresh_token(sent, clock=None, mint=None, env=None):
+    """The token to repeat a request with after GitHub answered 401 to one
+    that carried `sent`, or None when there is nothing better to send (no
+    source, the bounds reached, or the mint failed: said on stderr, never
+    with a token). `mint(path)` and `env` are injectable."""
+    clock = clock or time.time
+    env = os.environ if env is None else env
+    with _token_lock:
+        if sent in _token_state["stale"]:
+            return _token_state["latest"]       # another request already did it
+        source = env.get(TOKEN_SOURCE_ENV)
+        if not source:
+            return None
+        at = _token_state["at"]
+        if at is not None and clock() - at < TOKEN_REFRESH_MIN_AGE:
+            return None
+        if _token_state["refreshes"] >= TOKEN_REFRESH_MAX:
+            sys.stderr.write(
+                "warning: GitHub refused the token again after {} new token(s); "
+                "not minting another\n".format(TOKEN_REFRESH_MAX))
+            return None
+        try:
+            fresh = (mint or _mint_from_streams)(source)
+        except Exception as exc:
+            sys.stderr.write(
+                "warning: GitHub refused the token and a new one could not be "
+                "minted from {}: {}: {}\n".format(source, type(exc).__name__, exc))
+            return None
+        if not fresh or fresh == sent:
+            return None
+        _token_state["stale"].add(sent)
+        _token_state["latest"] = fresh
+        _token_state["refreshes"] += 1
+        _token_state["at"] = clock()
+        for name in _TOKEN_ENV_NAMES:           # git's credential helper reads these
+            if env.get(name) == sent:
+                env[name] = fresh
+        sys.stderr.write(
+            "note: GitHub refused the token (401); a new installation token was "
+            "minted (new token {}/{}) and the request is repeated\n".format(
+                _token_state["refreshes"], TOKEN_REFRESH_MAX))
+        return fresh
+
+
+def _bearer_of(req):
+    value = req.get_header("Authorization") or ""
+    return value[len("Bearer "):] if value.startswith("Bearer ") else None
+
+
 def _github_headers(url, token, extra=None):
     headers = {"Accept": "application/vnd.github+json",
                "User-Agent": "activity-overview"}
     if token and _auth_allowed(url):
-        headers["Authorization"] = f"Bearer {token}"
+        headers["Authorization"] = f"Bearer {_current_token(token)}"
     headers.update(extra or {})
     return headers
 
@@ -7508,6 +7599,12 @@ def _github_open(req, url, allow_404=False, opener=None, sleep=None, clock=None,
                 body = err.read()
             except Exception:
                 body = b""
+            if err.code == 401 and _auth_allowed(getattr(err, "url", None) or url):
+                sent = _bearer_of(req)
+                fresh = refresh_token(sent, clock) if sent else None
+                if fresh:
+                    req.add_header("Authorization", f"Bearer {fresh}")
+                    continue
             diagnostic = _format_http_error(url, err, body)
             kind, wait = _rate_limit_wait(err.code, err.headers,
                                           _error_message(body), clock, secondary)
