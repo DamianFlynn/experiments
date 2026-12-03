@@ -5187,11 +5187,10 @@ def _write_batch(out_dir, skill_dir, b, manifest, brief, view_paths="VIEW.json")
     by_key = {m["key"]: m for m in manifest}
 
     def check(key, src):
-        m = by_key[key]
-        return ("`sed -n '/<!-- story: {k}/,/<!-- \\/story/p' {src} | sed '/^<!-- \\/\\?story/d'"
-                " > {d}/tmp/{f}.md && python3 {s}/link.py {d}/{sl} --check-story {d}/tmp/{f}.md`"
-                .format(k=key, src=src, d=out_dir, f=slice_filename(key)[:-11], s=skill_dir,
-                        sl=m["slice"]))
+        # the story file is checked as written: link.py reads the story from
+        # between its markers, so no shell text tool stands between the two
+        return "`python3 {s}/link.py {d}/{sl} --check-story {src}`".format(
+            src=src, d=out_dir, s=skill_dir, sl=by_key[key]["slice"])
     lines = ["# Batch {}".format(b["id"]), "",
              "Write from the files listed here ONLY: never outside knowledge, never an invented "
              "fact, name, number or URL. Read `STORY_BRIEF.md` in this directory first.", "",

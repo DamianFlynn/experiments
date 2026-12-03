@@ -6957,6 +6957,20 @@ def _story_numbers(text, base):
     return nums
 
 
+_STORY_FILE_RE = re.compile(
+    r"\A\s*<!--\s*story:\s*\S+\s*-->[ \t]*\n(.*?)\n?[ \t]*<!--\s*/story\s*-->\s*\Z", re.S)
+
+
+def story_between_markers(text):
+    """The story of a file that is one marked story (`<!-- story: KEY -->`,
+    the story, `<!-- /story -->`, as a newsletter work package asks for it):
+    the text between the two markers. Any other text is returned as it is."""
+    m = _STORY_FILE_RE.match(text or "")
+    if not m or re.search(r"<!--\s*/?story\b", m.group(1)):
+        return text          # no markers, or more than one story
+    return m.group(1)
+
+
 def check_story_structure(slice_obj, text):
     """The mechanical part of the story brief's structure rules. Pure.
 
@@ -9499,7 +9513,9 @@ Enrich a bundle/view with trains and buckets, rewriting BUNDLE.json in place.
                        bundle: check the narrative at PATH against it — every
                        URL it cites and every quoted string must be in the
                        slice; prints the result as JSON, exit 0 when it
-                       passes, 1 when it does not
+                       passes, 1 when it does not; a file that is one story
+                       between `<!-- story: KEY -->` and `<!-- /story -->` is
+                       checked without the two marker lines
   --series PATH        also compare with, and record this window in, the
                        series index at PATH
   --priority-label PATTERN
@@ -9596,7 +9612,7 @@ def main(argv=None):
             sys.stderr.write("link.py: error: cannot read {} ({})\n".format(
                 argv[2], exc.strerror or exc))
             raise SystemExit(2)
-        result = check_story_evidence(sliced, story)
+        result = check_story_evidence(sliced, story_between_markers(story))
         json.dump(result, sys.stdout, indent=2)
         sys.stdout.write("\n")
         raise SystemExit(0 if result["ok"] else 1)
