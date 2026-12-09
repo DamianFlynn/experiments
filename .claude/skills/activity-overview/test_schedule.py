@@ -602,6 +602,47 @@ class TestStreamsIndependent(Case):
         self.assertEqual({k: v["result"] for k, v in top["streams"].items()},
                          {"bad": "failed", "good": "ok"})
 
+    def test_a_manifest_stream_with_registry_dates_is_skipped_not_fatal(self):
+        """--registry-dates on a manifest stream (members' module paths would go
+        to a public registry): that stream is not run, the others are; a
+        disabled one just loses the flag."""
+        with open(os.path.join(self.tmp, "g.json"), "w", encoding="utf-8") as fh:
+            json.dump({"project": "g", "repos": [{"owner": "o", "repo": "m"}]}, fh)
+        path = streams_file(self.tmp, [
+            {"id": "g", "kind": "manifest", "manifest": os.path.join(self.tmp, "g.json"),
+             "gather_flags": ["--registry-dates"]},
+            {"id": "good", "kind": "repo", "owner": "o", "repo": "r",
+             "gather_flags": ["--registry-dates"]},
+            {"id": "off", "kind": "manifest", "manifest": os.path.join(self.tmp, "g.json"),
+             "gather_flags": ["--registry-dates"], "enabled": False}])
+        cfg = schedule.load_streams(path)
+        by = {st["id"]: st for st in cfg["streams"]}
+        self.assertIn("single-repository", by["g"]["config_error"])
+        self.assertEqual(by["g"]["gather_flags"], [])
+        self.assertNotIn("config_error", by["off"])
+        self.assertEqual(by["off"]["gather_flags"], [])
+        self.assertEqual(by["good"]["gather_flags"], ["--registry-dates"])
+        code, out, err = self.run_cli(["run", "--streams", path, "--dry-run",
+                                       "--today", "2026-11-20"])
+        self.assertEqual(code, 0)
+        self.assertIn("skipped: stream 'g'", err)
+        self.assertIn("stream good", out)
+        self.assertNotIn("stream g (", out)
+        runner = Runner()
+        code, _out, err = self.run_cli(["run", "--streams", path, "--today", "2026-11-20"],
+                                       runner=runner)
+        self.assertEqual(code, 1)
+        self.assertEqual([a[a.index("--repo") + 1] for a in runner.gathers()], ["r"])
+        self.assertEqual(self.status("good")["last_run"]["result"], "ok")
+        # the stream named on purpose is still refused; the disabled one runs flagless
+        runner = Runner()
+        code, _out, _err = self.run_cli(["run", "--streams", path, "--stream", "off",
+                                         "--today", "2026-11-20"], runner=runner)
+        self.assertNotIn("--registry-dates", " ".join(" ".join(a) for a in runner.gathers()))
+        code, out, _err = self.run_cli(["check", "--streams", path])
+        self.assertEqual(code, 1)
+        self.assertIn("error: stream 'g'", out)
+
     def test_stream_selects_one_even_when_disabled(self):
         path = streams_file(self.tmp, [
             {"id": "a", "kind": "repo", "owner": "o", "repo": "r"},

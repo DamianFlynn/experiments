@@ -945,12 +945,29 @@ the merged work was plumbing (CI, docs generation, tests). Two keys:
   commit (`"commit"`). `first`: no version tag of that module in the clone is dated before
   the window. `{"collected": false, "reason"}` when the clone holds no tag or listing them
   failed. No network call: the tags the clone / fetch brought along.
+  `before` (since 2026-12): `{module: {"last": {tag, version, date, date_source, commit,
+  published_at?}, "versions": [...]}}`, the clone's tags dated BEFORE the window, for each
+  module with a tag in the window or a changed file in it: where a reader upgrades from,
+  and proof that a version declared in the window's changelog was published earlier (an
+  amended entry). Stores gathered before it lack the key; readers then behave as before.
+  `before[...].last` is the HIGHEST earlier version (a backport tagged after a later
+  minor is not where a reader upgrades from). With gather `--registry-dates`
+  (single-repository only), each item and each `before[...].last` the registry lists
+  carries `registry_created_at` (the catalog's `createdDate`, the tag's LAST push, from
+  `https://mcr.microsoft.com/api/v1/catalog/bicep/<module>/tags`, unauthenticated), and
+  `published_at` = the same time only when it lies within 7 days after the tag's `date`,
+  else `registry_repushed: true`. `tags.publish_dates` records the read: `{source:
+  "registry", registry, modules_read, unread?: [{module, reason}], not_in_registry?:
+  [tag], repushed?: [tag], stopped?: reason}`. `date` stays the tag's own date (window
+  membership, `first` and every count are unchanged).
 - **`unread`** (only when any) — file versions git could not read: a visible gap, never guessed.
 
 A view of exactly a gathered window carries the stored value verbatim (`validate.py
 --bundle` compares it). Any other view takes the items (all dated) of every gathered window
 overlapping it that fall inside it, once each, and adds `windows` and `covers_view`;
-`tags.windows_without_tags` names windows that listed none. For such a view the
+`tags.windows_without_tags` names windows that listed none. `tags.before` is the earliest
+overlapping window's (a later window's entry without any tag dated inside the view), plus
+the gathered tags dated before the view's start. For such a view the
 module layer makes no `declared_not_published` claim (a missing tag may sit in a window that
 listed none) and repeats the list in `module_changes.inputs.windows_without_tags`.
 
@@ -1074,7 +1091,14 @@ not start with a digit are not counted); `versions.published_not_declared` — v
 tagged in the window whose changelog entry the window did not add (declared earlier, or
 the module keeps no changelog). Versions compare without a leading `v`. The summary's
 `version_gaps` [{area, declared_not_published?, published_not_declared?}] rolls them up. A later tag outside the view is not visible to it: "not published" means "not
-tagged in this window".
+tagged in this window". A version the clone tagged BEFORE the window (module_notes
+`tags.before`) is `versions.published_before_window` instead, never
+`declared_not_published`: an entry amended in the window (a real case:
+`avm/ptn/ai-platform/baseline` 0.8.0, tagged 2026-01-20, its entry amended with a
+deprecation note in November 2026). `versions.before_window` {version, tag, date,
+date_source, published_at?} is the module's newest earlier tag (where a reader upgrades
+from); `versions.child_before_window` [{module, ...}] the same for the child modules the
+window tagged or declared.
 
 **Release notes text.** Each view release (`releases[]`) carries `notes` — the release's
 own text (GitHub's `body`), verbatim up to `gather.RELEASE_NOTES_CAP` = 4000 characters,
@@ -1228,8 +1252,12 @@ are unchanged), `link.build_story_list` adds **all** the stories, not a top N
     train touched (`link.train_released`): `{module, version, status, tag, date, url,
     registry?}`, `status` `published` (a version tag of the module in the window: its
     tag, date, tree `url`, the public registry reference `br/public:<module>:<version>`
-    for a Bicep module), `declared_not_published` (the changelog declared a version, no
+    for a Bicep module, and `published_at` when the registry was read),
+    `published_before_window` (declared in the window, tagged before it: the tag and
+    date of the earlier tag), `declared_not_published` (the changelog declared a version, no
     tag), `unknown` (declared, tags not read for the whole view) or `no_version_change`.
+    `released_counts` {modules, child_modules, versions} counts the `published` rows,
+    top-level modules and child modules (`child_of`) apart.
     **A version is the train's only when tied to it**: the changelog entry declaring it
     has one of the train's PRs as its source, its tag sits on one of the train's commits
     (the merge commit), or it is the module's first tag of the window on or after the

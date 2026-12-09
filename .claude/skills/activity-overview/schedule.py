@@ -101,7 +101,8 @@ CADENCES = ("weekly", "monthly")
 BOOL_FLAGS = frozenset((
     "--structural-iac", "--no-iac-build", "--no-pr-history", "--no-pr-checks",
     "--no-project-board", "--no-newcomers", "--no-affiliation",
-    "--no-workflows", "--no-releases", "--people-offline", "--no-clone"))
+    "--no-workflows", "--no-releases", "--people-offline", "--no-clone",
+    "--registry-dates"))
 VALUE_FLAGS = frozenset(("--branches", "--people-refresh-days", "--affiliation"))
 
 # Env names a stream may set for its gather: the skill's own knobs and the
@@ -417,6 +418,19 @@ def load_streams(path):
         st["cadence"] = cadence
         st["gather_flags"] = _check_flags(s.get("gather_flags"),
                                           "{}: gather_flags".format(what))
+        if "--registry-dates" in st["gather_flags"] and s.get("kind") != "repo":
+            # a manifest's members are other repositories: their module paths
+            # must not be sent to a public registry on the strength of one flag.
+            # Never fatal for the whole file: the flag is dropped; an enabled
+            # stream carrying it is not run (`config_error`), a disabled one
+            # just loses it.
+            st["gather_flags"] = [f for f in st["gather_flags"]
+                                  if f != "--registry-dates"]
+            if st["enabled"]:
+                st["config_error"] = (
+                    "{}: gather_flags: --registry-dates is for a single-repository "
+                    "stream only; the stream is not run until it is removed"
+                    .format(what))
         st["env"] = _check_env(s.get("env"), "{}: env".format(what))
         st["carry_previous_days"] = _int(
             s.get("carry_previous_days"), "{}: carry_previous_days".format(what),
@@ -1185,6 +1199,10 @@ def cmd_run(cfg, args, run=run_subprocess, now=utc_now, clock=time.monotonic,
     warnings = workspace_warnings(cfg, isdir=isdir)
     for w in warnings:
         sys.stderr.write("warning: {}\n".format(w))
+    refused = [s for s in streams if s.get("config_error")]
+    for s in refused:
+        sys.stderr.write("schedule.py: skipped: {}\n".format(s["config_error"]))
+    streams = [s for s in streams if not s.get("config_error")]
     plans = [(s, plan_stream(cfg, s, today, backfill)) for s in streams]
 
     if args.dry_run:
@@ -1236,12 +1254,14 @@ def cmd_run(cfg, args, run=run_subprocess, now=utc_now, clock=time.monotonic,
     budget = args.max_minutes * 60 if args.max_minutes else None
     version = version_of()
     rollup = {"schema": STATUS_SCHEMA, "workspace_warnings": warnings, "streams": {}}
-    skipped, failed = [], False
+    skipped, failed = [], bool(refused)
     try:
         log("run {} for {} stream(s), today {} (UTC), code {}".format(
             run_id, len(plans), today, (version or {}).get("sha")))
         for w in warnings:
             log("warning: " + w)
+        for s in refused:
+            log("skipped: " + s["config_error"])
         # One identity call: the token's expiry (and an early word when GitHub
         # refuses it). A failure here never stops the run: gather decides.
         if token_source is not None:
@@ -3122,10 +3142,13 @@ def cmd_check(cfg, isdir=os.path.isdir):
             s["carry_previous_days"], "" if s["enabled"] else ", DISABLED"))
         if s["kind"] == "manifest" and not os.path.isfile(s["manifest"]):
             lines.append("  warning: manifest {} does not exist yet".format(s["manifest"]))
+        if s.get("config_error"):
+            lines.append("  error: " + s["config_error"])
     for w in workspace_warnings(cfg, isdir=isdir):
         lines.append("warning: " + w)
     sys.stdout.write("\n".join(lines) + "\n")
-    return EXIT_OK
+    return EXIT_FAILED if any(s.get("config_error") for s in cfg["streams"]) \
+        else EXIT_OK
 
 
 # --- CLI ---------------------------------------------------------------------------

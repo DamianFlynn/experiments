@@ -346,6 +346,8 @@ def module_release(view, m, module=None):
     """What a module's changes mean for a reader, per version: `published`
     (with tag, date and link), `declared_not_published` (declared in the
     changelog, no tag in the window, tags read for the whole period),
+    `published_before_window` (declared in the window's changelog but tagged
+    before the window: the clone's earlier tags, module_notes.tags.before),
     `unknown` (tags not read for the whole period), or one row
     `no_version_change` when the window declared and tagged no version.
     `module` selects a child module (default: the module itself)."""
@@ -366,6 +368,7 @@ def module_release(view, m, module=None):
     for c in m.get("changelog") or []:
         if (c.get("module") or m["area"]) == module and c.get("version"):
             declared.add(version_key(c["version"]))
+    earlier = link._earlier_tags(view, module)
     rows = []
     for ver in sorted(set(pub) | {d for d in declared if d and d[0].isdigit()},
                       key=_vkey):
@@ -378,6 +381,24 @@ def module_release(view, m, module=None):
             for k in ("registry", "contents", "note"):
                 if p.get(k):
                     row[k] = p[k]
+            if p.get("published_at"):
+                row["published_at"] = p["published_at"][:10]
+            if p.get("registry_repushed"):
+                row["registry_repushed"] = True
+            rows.append(row)
+        elif earlier.get(link._bare_version(ver)) is not None:
+            # tagged before the window: a changelog entry amended now (e.g. a
+            # deprecation note added to the last version) is no new release
+            b = earlier[link._bare_version(ver)]
+            row = {"module": module, "version": ver,
+                   "status": "published_before_window"}
+            if b.get("tag"):
+                row["tag"] = b["tag"]
+                row["url"], row["url_source"] = tag_url(view, b["tag"])
+            if b.get("date"):
+                row["date"] = b["date"][:10]
+            if b.get("published_at"):
+                row["published_at"] = b["published_at"][:10]
             rows.append(row)
         else:
             rows.append({"module": module, "version": ver,
@@ -787,7 +808,8 @@ def _version_row(m, view=None):
                     if p.get("module") and p.get("module") != m.get("area")})
     if child:
         row["child_published"] = [{"module": a, "version": b} for a, b in child]
-    for k in ("declared_not_published", "published_not_declared", "releases"):
+    for k in ("declared_not_published", "published_not_declared", "releases",
+              "published_before_window", "before_window", "child_before_window"):
         if v.get(k):
             row[k] = v[k]
     return row
@@ -1998,6 +2020,42 @@ def _partly_read(row):
                 or row.get("threads_omitted") or row.get("events_omitted"))
 
 
+def is_child_module(module, modules=()):
+    """True when `module` is a child module: an AVM path deeper than
+    `avm/<res|ptn|utl>/<group>/<name>`, or any path nested under another
+    module of `modules` — modules that publish version tags, never a plain
+    parent directory. Child modules are published separately but are
+    normally consumed through their parent, so a count of "modules" is a
+    count of the others. Pure."""
+    module = module or ""
+    parts = module.split("/")
+    if parts[0] == "avm" and len(parts) >= 2 and parts[1] in ("res", "ptn", "utl"):
+        return len(parts) > 4
+    return any(o and o != module and module.startswith(o + "/") for o in modules)
+
+
+def version_tag_counts(view):
+    """The window's version tags split top-level vs child module
+    (`is_child_module`): {version_tags_top_level, version_tags_child,
+    modules_released, modules_released_top_level, child_modules_released}.
+    Read from module_notes.tags.items, the count the record's
+    `versions_published` is. Pure."""
+    tags = ((view.get("module_notes") or {}).get("tags") or {})
+    items = tags.get("items") or []
+    mods = {t.get("module") or "" for t in items}
+    # a parent is a module that publishes version tags (in the view or
+    # before it): a plain directory above several modules is not one
+    known = mods | set((tags.get("before") or {}).keys())
+    child = {m for m in mods if is_child_module(m, known)}
+    return {"version_tags_top_level": sum(1 for t in items
+                                          if (t.get("module") or "") not in child),
+            "version_tags_child": sum(1 for t in items
+                                      if (t.get("module") or "") in child),
+            "modules_released": len(mods),
+            "modules_released_top_level": len(mods - child),
+            "child_modules_released": len(child)}
+
+
 def section_numbers(views, multi=False):
     per = []
     for v in views:
@@ -2020,6 +2078,7 @@ def section_numbers(views, multi=False):
             tags = ((v.get("module_notes") or {}).get("tags") or {})
             if tags.get("collected"):
                 f["versions_published"] = len(tags.get("items") or [])
+                f.update(version_tag_counts(v))
                 if not _tags_complete(v):
                     f["versions_published_partial"] = True
         else:
@@ -2531,7 +2590,8 @@ def _module_index(views):
                 rp.add(area)
                 vs = rv.setdefault(area, set())
                 ver = m.get("versions") or {}
-                for k in ("changelog", "declared_not_published", "published_not_declared"):
+                for k in ("changelog", "declared_not_published", "published_not_declared",
+                          "published_before_window"):
                     vs.update(version_key(x) for x in ver.get(k) or [])
                     for x in ver.get(k) or []:
                         put(area, x)
@@ -2543,6 +2603,14 @@ def _module_index(views):
                 vf = ver.get("version_file") or {}
                 vs.update(version_key(x) for x in (vf.get("from"), vf.get("to")) if x)
                 put(area, vf.get("from"))
+                bw = ver.get("before_window") or {}
+                if bw.get("version"):
+                    vs.add(version_key(bw["version"]))
+                    put(area, bw["version"])
+                for cb in ver.get("child_before_window") or []:
+                    if cb.get("module") and cb.get("version"):
+                        rp.add(cb["module"])
+                        put(cb["module"], cb["version"])
                 put(area, vf.get("to"))
                 for cv in ver.get("child_version_files") or []:
                     if cv.get("module"):
@@ -3440,6 +3508,15 @@ def release_on(view, module, version, day):
     period = _period(view)
     if not period[1]:
         return "unknown"
+    earlier = link._earlier_tags(view, module)
+    if link._bare_version(version) in earlier:
+        # tagged before the view began: published from the tag's day on; a
+        # day before it (or of an undated earlier tag, before the view) is
+        # not known, never a negative the view cannot prove
+        tagged = (earlier[link._bare_version(version)] or {}).get("date")
+        if tagged:
+            return "published" if _day(tagged) <= day else "unknown"
+        return "published" if period[0] and day >= period[0] else "unknown"
     vk = version_key(version)
     # every date the record gives the version's tag (the module layer's
     # published rows; the story rows' released versions carry it too)
@@ -3900,7 +3977,8 @@ def state_claims(views, text, as_of=None, subject_story=None):
         "review_state_mismatch": verdicts(review, lambda k: prs[k]["review"], "pr"),
         "pr_state_mismatch": verdicts(pstate, lambda k: prs[k]["state"], "pr"),
         "release_status_mismatch": verdicts(
-            pub, lambda k: rel.get(k) if rel.get(k) in ("published", "declared_not_published")
+            pub, lambda k: "published" if rel.get(k) == "published_before_window"
+            else rel.get(k) if rel.get(k) in ("published", "declared_not_published")
             else ("unknown" if rel.get(k) == "unknown" else None), "version"),
     }
 
@@ -4227,7 +4305,9 @@ def social_candidates(views, hold_days=SOCIAL_HOLD_DAYS, automation=()):
                     options.append((pday, "published", dict(state, released=[
                         {k: x.get(k) for k in ("module", "version", "url", "registry", "date")}
                         for x in pub if _day(x["date"]) == pday])))
-                elif rel and all(x.get("status") == "no_version_change" for x in rel):
+                elif rel and all(x.get("status") in ("no_version_change",
+                                                     "published_before_window")
+                                 for x in rel):
                     options.append((mday, "merged_no_release", dict(state, release="no version change")))
                 else:
                     hold_end = _add_days(mday, hold_days)

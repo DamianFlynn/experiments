@@ -433,4 +433,8 @@ Where the view does not establish a fact the outline says `null` / `unknown`, ne
 zero or empty: publication without full tag coverage, a PR's release when a tag cannot be tied
 to it, a maintainer's counts without their input, the plumbing share without its share;
 `numbers.facts` marks a partial version count `versions_published_partial`, and the coverage
-notes name the windows whose tags were not listed.
+notes name the windows whose tags were not listed. `numbers.facts` also splits the version
+tags top-level vs child module (`version_tags_top_level`, `version_tags_child`,
+`modules_released`, `modules_released_top_level`, `child_modules_released`): give the
+top-level figure first and the child modules apart, never one sum as "modules"
+(report-sections 6d).

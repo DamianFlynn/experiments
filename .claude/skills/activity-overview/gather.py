@@ -2302,7 +2302,28 @@ def parse_version_file(text):
     return None
 
 
-def parse_version_tags(raw, from_date, to_date):
+def _tag_version_key(version):
+    """A sort key for a version string (`v1.10.0` after `v1.9.2`). Pure."""
+    v = str(version or "")
+    v = v[1:] if v[:1] in ("v", "V") else v
+    core = re.split(r"[-+]", v, maxsplit=1)[0]
+    return tuple(int(x) if x.isdigit() else 0 for x in core.split(".")), v
+
+
+def _ancestor_dirs(paths):
+    """Every directory a path of `paths` sits in, at any depth. Pure."""
+    out = set()
+    for p in paths or ():
+        d = (p or "").rpartition("/")[0]
+        while d:
+            if d in out:
+                break
+            out.add(d)
+            d = d.rpartition("/")[0]
+    return out
+
+
+def parse_version_tags(raw, from_date, to_date, interest_paths=None):
     """The window's version tags from `git for-each-ref` output in
     TAG_LIST_FORMAT. Pure.
 
@@ -2313,7 +2334,17 @@ def parse_version_tags(raw, from_date, to_date):
     committer date of the tagged commit (`"commit"`: a lightweight tag holds
     no date of its own), as a UTC timestamp. Tags dated in [from, to] are
     returned, each with `first`: no version tag of the same module in the
-    clone is dated before `from`. -> {"items": [...], "undated": n}."""
+    clone is dated before `from`.
+
+    `before`: what the clone holds of the same modules from BEFORE the window,
+    so a reader never takes "no tag in the window" for "never published":
+    {module: {"last": the HIGHEST version tagged before `from` (tag, version,
+    date, date_source, commit) — where a reader upgrades from; a backport
+    tagged after a later minor (0.12.1 after 0.13.0) is not it —, "versions":
+    every version tagged before `from`, by date}} for each module with a tag in the window, and for each
+    module whose folder holds one of `interest_paths` (the window's changed
+    files) — a module touched in the window but not released in it still
+    gets its last version. -> {"items": [...], "before": {...}, "undated": n}."""
     rows = []
     undated = 0
     for line in (raw or "").split("\n"):
@@ -2332,12 +2363,226 @@ def parse_version_tags(raw, from_date, to_date):
                      "date": stamp,
                      "date_source": "tagger" if otype == "tag" else "commit",
                      "commit": peeled or oid})
-    earlier = {r["module"] for r in rows
-               if not in_window(r["date"], from_date, None)}
+    earlier_rows = [r for r in rows if not in_window(r["date"], from_date, None)]
+    earlier = {r["module"] for r in earlier_rows}
     items = [dict(r, first=r["module"] not in earlier) for r in rows
              if in_window(r["date"], from_date, to_date)]
     items.sort(key=lambda r: (r["date"], r["tag"]))
-    return {"items": items, "undated": undated}
+    interest = {r["module"] for r in items}
+    interest |= _ancestor_dirs(interest_paths) & earlier
+    if "" in earlier and interest_paths:
+        interest.add("")          # a root-versioned repository: any change counts
+    before = {}
+    for r in sorted((r for r in earlier_rows if r["module"] in interest),
+                    key=lambda r: (r["date"], _tag_version_key(r["version"]), r["tag"])):
+        b = before.setdefault(r["module"], {"last": None, "versions": []})
+        if b["last"] is None or _tag_version_key(r["version"]) >= \
+                _tag_version_key(b["last"]["version"]):
+            b["last"] = {k: r[k] for k in ("tag", "version", "date", "date_source",
+                                           "commit")}
+        if r["version"] not in b["versions"]:
+            b["versions"].append(r["version"])
+    return {"items": items, "before": before, "undated": undated}
+
+
+# --- Publish dates from the public registry ----------------------------------
+#
+# A lightweight tag holds no date of its own, so `date_source: "commit"` is the
+# day of the tagged commit, not the day the version became available. The
+# public Bicep registry records when each version was pushed: its catalog
+# (https://mcr.microsoft.com/api/v1/catalog/bicep/<module>/tags) lists every
+# tag with `createdDate`. Opt-in (`--registry-dates`, single-repository runs
+# only), unauthenticated (no token is ever sent there), one request per module
+# of interest, cached for the run, with an overall deadline and a circuit
+# breaker. A module the registry does not answer for is listed, never guessed.
+#
+# `createdDate` is the LAST push of that tag, not always the first: the
+# registry re-pushed old versions (avm/res/key-vault/vault 0.1.0, tagged
+# 2023-10-15, shows 2026-10-19). So it is kept as `registry_created_at`, and
+# becomes `published_at` only when it falls within REGISTRY_PUBLISH_TOLERANCE
+# after the tag's own date; otherwise the row says `registry_repushed: true`
+# and the tag's date stays the only date.
+
+BICEP_REGISTRY_HOST = "mcr.microsoft.com"
+BICEP_REGISTRY_CATALOG = ("https://mcr.microsoft.com/api/v1/catalog/bicep/{module}/tags"
+                          "?reg=mar")
+REGISTRY_TIMEOUT_SECONDS = 10
+REGISTRY_MODULES_MAX = 400       # requests per window, at most
+REGISTRY_DEADLINE_SECONDS = 300  # all requests of one window, at most
+REGISTRY_FAILURES_MAX = 5        # consecutive failures that stop the reads
+REGISTRY_PUBLISH_TOLERANCE = datetime.timedelta(days=7)
+
+
+class RegistryRateLimited(RuntimeError):
+    """The registry answered 429: every further request is stopped."""
+
+
+class RegistryNotFound(RuntimeError):
+    """The registry answered 404: it does not hold the module. An answer, not
+    a failure: it never counts toward the breaker."""
+
+
+def parse_registry_catalog(text):
+    """{version: UTC timestamp} from a registry catalog answer (a JSON list of
+    {name, createdDate}), or None when the answer is not such a list (an
+    error or HTML page served with 200: unread, not "no versions"). Pure."""
+    try:
+        doc = json.loads(text or "")
+    except ValueError:
+        return None
+    if not isinstance(doc, list):
+        return None
+    out = {}
+    for row in doc:
+        if isinstance(row, dict) and isinstance(row.get("name"), str):
+            stamp = _utc_timestamp(str(row.get("createdDate") or ""))
+            if stamp:
+                out[row["name"]] = stamp
+    return out
+
+
+def bicep_registry_dates(opener=None, timeout=REGISTRY_TIMEOUT_SECONDS):
+    """The production `registry_dates(module)` seam: {version: created} of the
+    module in the public Bicep registry; raises RuntimeError when it does not
+    answer (404 for a module never published there; an unreadable body) and
+    RegistryRateLimited on 429."""
+    opener = opener or urllib.request.build_opener()
+    cache = {}
+
+    def read(module):
+        if module in cache:
+            return cache[module]
+        if not module or not re.match(r"^[a-z0-9][a-z0-9/._-]*$", module) \
+                or ".." in module:
+            raise RuntimeError("not a registry module path")
+        url = BICEP_REGISTRY_CATALOG.format(module=urllib.parse.quote(module))
+        req = urllib.request.Request(url, headers={
+            "Accept": "application/json", "User-Agent": "activity-overview"})
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                text = resp.read().decode("utf-8", "replace")
+        except urllib.error.HTTPError as exc:
+            exc.close()
+            if exc.code == 429:
+                raise RegistryRateLimited("HTTP 429") from None
+            if exc.code == 404:
+                raise RegistryNotFound("HTTP 404") from None
+            raise RuntimeError("HTTP {}".format(exc.code)) from None
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
+            raise RuntimeError(str(exc).splitlines()[0] if str(exc) else
+                               type(exc).__name__) from None
+        got = parse_registry_catalog(text)
+        if got is None:
+            raise RuntimeError("the answer is not a tag list")
+        cache[module] = got
+        return got
+    return read
+
+
+def _registry_order(tags, limit):
+    """(modules to read, modules over the cap): the window's own tag modules
+    first, then the modules of `before` only, each group by name. Pure."""
+    window = sorted({t.get("module") or "" for t in tags.get("items") or []})
+    rest = sorted(set((tags.get("before") or {}).keys()) - set(window))
+    order = window + rest
+    return order[:limit], order[limit:]
+
+
+def _date_of(stamp):
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def add_registry_dates(tags, registry_dates, registry=BICEP_REGISTRY_HOST,
+                       limit=REGISTRY_MODULES_MAX,
+                       deadline_seconds=REGISTRY_DEADLINE_SECONDS,
+                       failures_max=REGISTRY_FAILURES_MAX, clock=time.monotonic):
+    """Registry dates on every window tag item and every `before[module].last`
+    of a collected `tags` value, in place, and the read recorded as
+    `tags.publish_dates`: {source: "registry", registry, modules_read,
+    [unread: [{module, reason}]], [not_in_registry: [tag]], [repushed: [tag]],
+    [stopped: reason]}.
+
+    Each row the registry lists gets `registry_created_at`; it is also its
+    `published_at` (the publish date readers print) only when it lies within
+    REGISTRY_PUBLISH_TOLERANCE after the tag's own `date` — else the row gets
+    `registry_repushed: true` (a later re-push, not the first publish). The
+    window's own modules are read first (the cap never drops them); the reads
+    stop at the deadline, after `failures_max` failures in a row (5xx,
+    timeouts, connection errors, unreadable answers; a 404 is an answer and
+    resets the count), or on a 429, and every module not read is listed with
+    the reason."""
+    read, over = _registry_order(tags, limit)
+    dates, unread, stopped = {}, [], None
+    started, failures = clock(), 0
+    for module in read:
+        if stopped is None and clock() - started >= deadline_seconds:
+            stopped = "deadline of {}s reached".format(deadline_seconds)
+        if stopped is None and failures >= failures_max:
+            stopped = "{} failures in a row".format(failures_max)
+        if stopped is not None:
+            unread.append({"module": module, "reason": "not read: " + stopped})
+            continue
+        try:
+            dates[module] = registry_dates(module)
+            failures = 0
+        except RegistryRateLimited as exc:
+            stopped = "rate limited ({})".format(exc)
+            unread.append({"module": module, "reason": str(exc)})
+        except RegistryNotFound as exc:
+            failures = 0          # the registry answered: it is up
+            unread.append({"module": module, "reason": str(exc)})
+        except RuntimeError as exc:
+            failures += 1
+            unread.append({"module": module, "reason": str(exc)})
+    for module in over:
+        unread.append({"module": module, "reason": "over the per-window limit"})
+    missing, repushed = [], []
+    rows = list(tags.get("items") or []) + [
+        b["last"] for b in (tags.get("before") or {}).values() if b.get("last")]
+    for row in rows:
+        # a before-window `last` row carries no `module`: its tag names it
+        module = row["module"] if "module" in row else \
+            (row.get("tag") or "").rpartition("/")[0]
+        got = dates.get(module)
+        if got is None:
+            continue
+        stamp = got.get(row.get("version"))
+        if not stamp:
+            missing.append(row.get("tag"))
+            continue
+        row["registry_created_at"] = stamp
+        pushed, tagged = _date_of(stamp), _date_of(row.get("date"))
+        # a push may precede the tagging commit's clock by minutes, never days
+        if pushed and tagged and \
+                -datetime.timedelta(hours=1) <= pushed - tagged <= REGISTRY_PUBLISH_TOLERANCE:
+            row["published_at"] = stamp
+        else:
+            row["registry_repushed"] = True
+            repushed.append(row.get("tag"))
+    info = {"source": "registry", "registry": registry, "modules_read": len(dates)}
+    if unread:
+        info["unread"] = unread
+    if missing:
+        info["not_in_registry"] = sorted(set(m for m in missing if m))
+    if repushed:
+        info["repushed"] = sorted(set(m for m in repushed if m))
+    if stopped:
+        info["stopped"] = stopped
+    tags["publish_dates"] = info
+    return tags
+
+
+def registry_dates_seam(args):
+    """The `registry_dates` seam acquire passes to collect_module_notes: the
+    public Bicep registry reader with `--registry-dates` on a single-repository
+    run, else None (a manifest member never sends its module paths)."""
+    if getattr(args, "registry_dates", False) and not getattr(args, "manifest_member",
+                                                               False):
+        return bicep_registry_dates()
+    return None
 
 
 def git_blob_reader(clone_dir, run=None):
@@ -2383,7 +2628,8 @@ def _note_file_kind(path):
     return None
 
 
-def collect_module_notes(code_events, read_blob, list_tags, from_date, to_date):
+def collect_module_notes(code_events, read_blob, list_tags, from_date, to_date,
+                         registry_dates=None):
     """The window's `module_notes` fact. Pure given its two seams.
 
     For every file-level code event (the window's, boundary commits already
@@ -2397,9 +2643,12 @@ def collect_module_notes(code_events, read_blob, list_tags, from_date, to_date):
     - `versions`: [{path, module, commit, date, change, [old_path], from,
       to}] — version.json `version` before -> after, when it moved (or the
       file was added with one);
-    - `tags`: {"collected": true, "source": "clone", "items", ["undated"]}
-      (parse_version_tags), or {"collected": false, "reason"} when the clone
-      holds no tag or listing them failed;
+    - `tags`: {"collected": true, "source": "clone", "items", "before",
+      ["undated"], ["publish_dates"]} (parse_version_tags: `before` holds the
+      earlier tags of the window's modules; `publish_dates` and each row's
+      `published_at` only with the `registry_dates` seam: add_registry_dates),
+      or {"collected": false, "reason"} when the clone holds no tag or listing
+      them failed;
     - `unread` (only when any): [{path, commit, date, reason}] file versions git
       could not read (with the commit date) — a visible gap, never guessed.
     Deleted files add nothing (the code events record the deletion)."""
@@ -2451,11 +2700,18 @@ def collect_module_notes(code_events, read_blob, list_tags, from_date, to_date):
         if not (raw_tags or "").strip():
             tags = {"collected": False, "reason": "the clone holds no tags"}
         else:
-            parsed = parse_version_tags(raw_tags, from_date, to_date)
+            parsed = parse_version_tags(
+                raw_tags, from_date, to_date,
+                interest_paths=[ev.get("path") for ev in code_events
+                                if ev.get("path")])
             tags = {"collected": True, "source": "clone",
                     "items": parsed["items"]}
+            if parsed["before"]:
+                tags["before"] = parsed["before"]
             if parsed["undated"]:
                 tags["undated"] = parsed["undated"]
+            if registry_dates is not None:
+                add_registry_dates(tags, registry_dates)
     notes = {"collected": True, "changelogs": changelogs,
              "versions": versions, "tags": tags}
     if unread:
@@ -6601,6 +6857,17 @@ def parse_args(argv):
     # Whole-tree module graph (issue #92): statically scan every tracked
     # Terraform module dir and Bicep `<area>/main.bicep` for direct module deps,
     # not just the areas changed in the window. Always on for --manifest members.
+    p.add_argument("--registry-dates", dest="registry_dates", action="store_true",
+                   help="look up when each version tag of the window (and the "
+                        "last one before it, per module) was pushed to the public "
+                        "Bicep registry (mcr.microsoft.com/bicep, unauthenticated, "
+                        "one request per module, at most 5 minutes a window): "
+                        "`registry_created_at`, and `published_at` when that is "
+                        "within 7 days of the tag's date (else a later re-push), "
+                        "beside the tagged commit's date. It changes no count and "
+                        "no month: those stay on the tag's date. For a single "
+                        "repository whose tags are Bicep registry modules "
+                        "(Azure/bicep-registry-modules); refused with --manifest")
     p.add_argument("--structural-iac", dest="structural_iac", action="store_true",
                    help="also scan the whole tracked tree for Terraform and Bicep "
                         "module dependencies (static, no build), so modules not "
@@ -6634,6 +6901,9 @@ def parse_args(argv):
     if args.manifest and (args.owner or args.repo
                           or getattr(args, "from") or args.to):
         p.error("--manifest is mutually exclusive with --owner/--repo/--from/--to")
+    if args.manifest and getattr(args, "registry_dates", False):
+        p.error("--registry-dates is for a single repository, not --manifest: "
+                "the members' module paths would be sent to the public registry")
     # Single-repo flags get the same name/date rules as a manifest member
     # (shared validators in manifest.py): owner/repo go unescaped into API and
     # clone URLs, and the window must be real YYYY-MM-DD dates with from <= to.
@@ -10516,7 +10786,7 @@ def acquire(args, env):
     if walk_clone:
         module_notes = collect_module_notes(
             code_events, git_blob_reader(clone_dir), git_tag_lister(clone_dir),
-            frm, to)
+            frm, to, registry_dates=registry_dates_seam(args))
         sys.stderr.write(
             f"module notes: {owner}/{repo}: {len(module_notes['changelogs'])} "
             f"changelog update(s), {len(module_notes['versions'])} version "
@@ -12860,6 +13130,8 @@ def _member_args(base, member, frm, to):
     setattr(ns, "from", frm)   # 'from' is a Python keyword: set via attribute
     ns.to = to
     ns.structural_iac = True   # manifest members get the whole-tree module scan
+    ns.manifest_member = True  # and never send module paths to a registry
+    ns.registry_dates = False
     return ns
 
 
