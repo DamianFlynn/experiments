@@ -383,6 +383,8 @@ def module_release(view, m, module=None):
                     row[k] = p[k]
             if p.get("published_at"):
                 row["published_at"] = p["published_at"][:10]
+            if p.get("registry_repushed"):
+                row["registry_repushed"] = True
             rows.append(row)
         elif earlier.get(link._bare_version(ver)) is not None:
             # tagged before the window: a changelog entry amended now (e.g. a
@@ -2021,7 +2023,8 @@ def _partly_read(row):
 def is_child_module(module, modules=()):
     """True when `module` is a child module: an AVM path deeper than
     `avm/<res|ptn|utl>/<group>/<name>`, or any path nested under another
-    module of `modules`. Child modules are published separately but are
+    module of `modules` — modules that publish version tags, never a plain
+    parent directory. Child modules are published separately but are
     normally consumed through their parent, so a count of "modules" is a
     count of the others. Pure."""
     module = module or ""
@@ -2037,11 +2040,12 @@ def version_tag_counts(view):
     modules_released, modules_released_top_level, child_modules_released}.
     Read from module_notes.tags.items, the count the record's
     `versions_published` is. Pure."""
-    items = (((view.get("module_notes") or {}).get("tags") or {}).get("items") or [])
+    tags = ((view.get("module_notes") or {}).get("tags") or {})
+    items = tags.get("items") or []
     mods = {t.get("module") or "" for t in items}
-    known = mods | {m.get("area") for m in
-                    ((view.get("module_changes") or {}).get("modules") or [])
-                    if isinstance(m, dict) and m.get("area")}
+    # a parent is a module that publishes version tags (in the view or
+    # before it): a plain directory above several modules is not one
+    known = mods | set((tags.get("before") or {}).keys())
     child = {m for m in mods if is_child_module(m, known)}
     return {"version_tags_top_level": sum(1 for t in items
                                           if (t.get("module") or "") not in child),
@@ -3504,9 +3508,15 @@ def release_on(view, module, version, day):
     period = _period(view)
     if not period[1]:
         return "unknown"
-    if link._bare_version(version) in link._earlier_tags(view, module) and \
-            (not period[0] or day >= period[0]):
-        return "published"   # tagged before the view began
+    earlier = link._earlier_tags(view, module)
+    if link._bare_version(version) in earlier:
+        # tagged before the view began: published from the tag's day on; a
+        # day before it (or of an undated earlier tag, before the view) is
+        # not known, never a negative the view cannot prove
+        tagged = (earlier[link._bare_version(version)] or {}).get("date")
+        if tagged:
+            return "published" if _day(tagged) <= day else "unknown"
+        return "published" if period[0] and day >= period[0] else "unknown"
     vk = version_key(version)
     # every date the record gives the version's tag (the module layer's
     # published rows; the story rows' released versions carry it too)

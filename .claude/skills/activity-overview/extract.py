@@ -1417,6 +1417,16 @@ def _merged_newcomers(conn, project, repo, inside, ts_from, ts_to):
     return out
 
 
+def _version_key(version):
+    """A sort key for a version string (`v1.10.0` after `v1.9.2`): the same
+    rule as gather._tag_version_key, kept here so the reader needs no gather
+    import. Pure."""
+    v = str(version or "")
+    v = v[1:] if v[:1] in ("v", "V") else v
+    core = v.split("-", 1)[0].split("+", 1)[0]
+    return tuple(int(x) if x.isdigit() else 0 for x in core.split(".")), v
+
+
 def _merged_module_notes(conn, project, repo, overlapping, recorded, ts_from,
                          ts_to):
     """The `module_notes` of a view that is not exactly one gathered window.
@@ -1466,7 +1476,8 @@ def _merged_module_notes(conn, project, repo, overlapping, recorded, ts_from,
                         item.get("date"), ts_from, None):
                     earlier_items.append(item)
             # `values` is in window order: the earliest window's view of
-            # "before" is the widest; a later window only adds modules
+            # "before" is the widest; a later window only adds modules (and
+            # its entry may name tags that are inside the view: filtered below)
             for module, b in (t.get("before") or {}).items():
                 if module not in before and isinstance(b, dict):
                     before[module] = {"last": b.get("last"),
@@ -1475,18 +1486,40 @@ def _merged_module_notes(conn, project, repo, overlapping, recorded, ts_from,
                 publish.append(t["publish_dates"])
         else:
             tagless.append({"from": k[0], "to": k[1]})
-    # a gathered window's tags dated before the view's start are "before" too
+    # nothing "before" may be a tag inside the view (a later window's entry
+    # for a module first tagged in an earlier window of the view)
+    inside_view = {}
+    for item in tags.values():
+        inside_view.setdefault(item.get("module") or "", set()).add(item.get("version"))
+    for module in list(before):
+        b = before[module]
+        b["versions"] = [v for v in b["versions"]
+                         if v not in inside_view.get(module, ())]
+        last = b.get("last") or {}
+        if last and (last.get("version") in inside_view.get(module, ())
+                     or graphstore.ts_in_window(last.get("date"), ts_from, None)):
+            b["last"] = None
+        if not b["versions"] and not b["last"]:
+            del before[module]
+    # a gathered window's tags dated before the view's start are "before" too;
+    # `last` is the highest version (where a reader upgrades from)
     for item in sorted(earlier_items, key=lambda i: (str(i.get("date") or ""),
                                                      str(i.get("tag") or ""))):
         module = item.get("module") or ""
         b = before.setdefault(module, {"last": None, "versions": []})
         last = b.get("last") or {}
-        if str(item.get("date") or "") >= str(last.get("date") or ""):
+        if not last or _version_key(item.get("version")) >= \
+                _version_key(last.get("version")):
             b["last"] = {key: item[key] for key in (
-                "tag", "version", "date", "date_source", "commit", "published_at")
-                if key in item}
+                "tag", "version", "date", "date_source", "commit", "published_at",
+                "registry_created_at", "registry_repushed") if key in item}
         if item.get("version") not in b["versions"]:
             b["versions"].append(item.get("version"))
+    for module in list(before):
+        if before[module].get("last") is None and before[module]["versions"]:
+            # the newest-dated entry lost its tag to the view: keep the
+            # versions (proof of publication), no upgrade-from row
+            before[module].pop("last")
 
     def ordered(items):
         return sorted(items, key=lambda i: (str(i.get("date") or ""),

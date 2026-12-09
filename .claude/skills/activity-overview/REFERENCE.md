@@ -103,15 +103,29 @@ content implies, and a person no contribution references any more is deleted (#1
 
 **Registry publish dates (`--registry-dates`).** A lightweight tag holds no date of its
 own, so a version tag's `date` is the tagged commit's (`date_source: commit`), and
-Azure/bicep-registry-modules publishes no GitHub releases. With `--registry-dates` the
-gather asks the public Bicep registry's catalog
+Azure/bicep-registry-modules publishes no GitHub releases. With `--registry-dates` a
+single-repository gather asks the public Bicep registry's catalog
 (`https://mcr.microsoft.com/api/v1/catalog/bicep/<module>/tags`, unauthenticated, no token
-is ever sent there) once per module of the window (at most 400) and sets `published_at`, the
-registry's push time, on every version tag of the window and on each module's last tag
-before it (`module_notes.tags.before`). A module the registry does not answer for is listed
-in `tags.publish_dates.unread`, never guessed. A stream adds it with `"gather_flags":
-["--registry-dates"]`. About 0.4 s a module: one to two minutes for a month of the AVM
-Bicep repository.
+is ever sent there) once per module, the window's own tag modules first (at most 400
+modules, at most 5 minutes a window, stopping after 5 failures in a row or on HTTP 429).
+Refused with `--manifest`, and for a manifest stream in the streams file: members' module
+paths are never sent.
+
+What it adds: `registry_created_at` (the registry's `createdDate`, the LAST push of the
+tag) on every version tag of the window and on each module's `tags.before[...].last`, and
+`published_at` = that time only when it lies within 7 days after the tag's own date; a
+row outside that gets `registry_repushed: true` instead (the registry re-pushed old
+versions: `avm/res/key-vault/vault` 0.1.0, tagged 2023-10-15, shows 2026-10-19). Readers
+carry `published_at` into `versions.published[]`, `before_window`, story `released[]`
+rows and the newsletter's release rows; `tags.publish_dates` records the read (modules
+read, unread with reasons, `not_in_registry`, `repushed`, `stopped`).
+
+What it does NOT change: which window a tag belongs to, `first`, `before`, every count,
+`release_on` and the social post's day all stay on the tag's `date`. So a version tagged
+on 30 November and pushed on 1 December is a November version whose record line may say
+"published 1 December", while its social post is dated 30 November. About 0.4 s a module:
+one to two minutes for a month of the AVM Bicep repository. A stream adds it with
+`"gather_flags": ["--registry-dates"]`.
 
 **Whole-tree module graph (`--structural-iac`).** By default a single-repo gather builds
 IaC edges only for the areas changed in the window, and only with the `bicep`/`terraform`

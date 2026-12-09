@@ -342,9 +342,15 @@ work when `on_behalf_of` shows it).
    >    "from 0.3.8 (published 25 September 2025) to 0.4.0". A version whose status is
    >    `published_before_window` was published before the month (its changelog entry was
    >    only amended in it, for example with a deprecation note): never call it
-   >    "declared, not yet published". Date a version by `published_at` (the registry's
-   >    push time) when the row has it, else by the tag's `date` and say it is the tagged
-   >    commit's date.
+   >    "declared, not yet published". Date a version by `published_at` when the row has
+   >    it (the registry's push time, set only when it lies within 7 days after the tag's
+   >    date), else by the tag's `date` and say it is the tagged commit's date. Never
+   >    print `registry_created_at` as a publish date: a row with `registry_repushed:
+   >    true` was pushed again later (the registry re-pushed old versions in October
+   >    2026), so its registry date says nothing about when it was first published.
+   >    Which month a version belongs to, and every count, follow the tag's `date`, not
+   >    `published_at`: a version tagged on 30 November and pushed on 1 December is a
+   >    November version "published 1 December".
    > 6d. *Counting modules.* A child module (a module inside another module's folder,
    >    `avm/res/<group>/<name>/<child>`) is published on its own but is normally used
    >    through its parent. When the record counts modules or version tags, give the

@@ -950,19 +950,24 @@ the merged work was plumbing (CI, docs generation, tests). Two keys:
   module with a tag in the window or a changed file in it: where a reader upgrades from,
   and proof that a version declared in the window's changelog was published earlier (an
   amended entry). Stores gathered before it lack the key; readers then behave as before.
-  With gather `--registry-dates`, each item and each `before[...].last` carries
-  `published_at` (the public Bicep registry's push time of that version, from
-  `https://mcr.microsoft.com/api/v1/catalog/bicep/<module>/tags`, unauthenticated) and
-  `tags.publish_dates` records the read: `{source: "registry", registry, modules_read,
-  unread?: [{module, reason}], not_in_registry?: [tag]}`. `date` stays the tag's own date
-  (window membership and `first` are unchanged).
+  `before[...].last` is the HIGHEST earlier version (a backport tagged after a later
+  minor is not where a reader upgrades from). With gather `--registry-dates`
+  (single-repository only), each item and each `before[...].last` the registry lists
+  carries `registry_created_at` (the catalog's `createdDate`, the tag's LAST push, from
+  `https://mcr.microsoft.com/api/v1/catalog/bicep/<module>/tags`, unauthenticated), and
+  `published_at` = the same time only when it lies within 7 days after the tag's `date`,
+  else `registry_repushed: true`. `tags.publish_dates` records the read: `{source:
+  "registry", registry, modules_read, unread?: [{module, reason}], not_in_registry?:
+  [tag], repushed?: [tag], stopped?: reason}`. `date` stays the tag's own date (window
+  membership, `first` and every count are unchanged).
 - **`unread`** (only when any) — file versions git could not read: a visible gap, never guessed.
 
 A view of exactly a gathered window carries the stored value verbatim (`validate.py
 --bundle` compares it). Any other view takes the items (all dated) of every gathered window
 overlapping it that fall inside it, once each, and adds `windows` and `covers_view`;
 `tags.windows_without_tags` names windows that listed none. `tags.before` is the earliest
-overlapping window's, plus the gathered tags dated before the view's start. For such a view the
+overlapping window's (a later window's entry without any tag dated inside the view), plus
+the gathered tags dated before the view's start. For such a view the
 module layer makes no `declared_not_published` claim (a missing tag may sit in a window that
 listed none) and repeats the list in `module_changes.inputs.windows_without_tags`.
 

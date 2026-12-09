@@ -5,7 +5,8 @@ Reported on the November 2026 AVM Bicep record (2026-12-09):
   last version, `avm/ptn/ai-platform/baseline` 0.8.0, tagged 2026-01-20) was
   written "declared in the changelog, not yet published", because the reader
   compared the window's changelog with the window's tags only. An audit of
-  the January to December stores found 11 such versions in 8 months;
+  the January to December 2026 stores found 10 such versions, misreported
+  11 times in 6 months (virtual-machine 0.22.2 in July and in August);
 - the last version of a module before the month was not in the record
   (`avm/res/kubernetes-configuration/extension` 0.3.8, tagged 2025-09-25,
   before the stores' first window);
@@ -18,6 +19,7 @@ import json
 import os
 import sys
 import unittest
+import unittest.mock
 import urllib.error
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -70,6 +72,18 @@ class TestBeforeWindow(unittest.TestCase):
         # only the modules of interest: not the whole clone
         self.assertNotIn("avm/res/untouched/thing", got["before"])
 
+    def test_last_is_the_highest_earlier_version_not_the_newest_tag(self):
+        # storage-account 0.12.1 (a backport) was tagged after 0.13.0
+        sa = "avm/res/storage/storage-account"
+        got = gather.parse_version_tags(raw(
+            (f"{sa}/0.12.0", "commit", "2026-03-01T00:00:00Z", "a", ""),
+            (f"{sa}/0.13.0", "commit", "2026-04-01T00:00:00Z", "b", ""),
+            (f"{sa}/0.12.1", "commit", "2026-05-01T00:00:00Z", "c", ""),
+            (f"{sa}/0.14.0", "commit", "2026-11-03T00:00:00Z", "d", "")),
+            "2026-11-01", "2026-11-30")
+        self.assertEqual(got["before"][sa]["last"]["version"], "0.13.0")
+        self.assertEqual(got["before"][sa]["versions"], ["0.12.0", "0.13.0", "0.12.1"])
+
     def test_collect_module_notes_keeps_before(self):
         repo = type("R", (), {"read_blob": lambda self, r, p: None,
                               "list_tags": lambda self: TAGS})()
@@ -91,8 +105,10 @@ class TestRegistryDates(unittest.TestCase):
         self.assertEqual(gather.parse_registry_catalog(self.CATALOG),
                          {"0.3.8": "2025-09-25T07:28:21Z",
                           "0.4.0": "2026-11-26T08:14:05Z"})
-        for text in ("", "nope", '{"a": 1}', "[1, 2]"):
-            self.assertEqual(gather.parse_registry_catalog(text), {})
+        self.assertEqual(gather.parse_registry_catalog("[1, 2]"), {})
+        # not a tag list at all: unread, never "no versions"
+        for text in ("", "nope", '{"a": 1}', "<html>error</html>"):
+            self.assertIsNone(gather.parse_registry_catalog(text), text)
 
     def test_published_at_beside_the_commit_date(self):
         tags = gather.parse_version_tags(TAGS, "2026-11-01", "2026-11-30")
@@ -111,6 +127,7 @@ class TestRegistryDates(unittest.TestCase):
                          ("2026-11-26T08:00:05Z", "commit", "2026-11-26T08:14:05Z"))
         self.assertEqual(tags["before"][EXT]["last"]["published_at"],
                          "2025-09-25T07:28:21Z")
+        self.assertEqual(ext["registry_created_at"], "2026-11-26T08:14:05Z")
         self.assertEqual(tags["publish_dates"], {
             "source": "registry", "registry": "mcr.microsoft.com", "modules_read": 1,
             "unread": [{"module": f"{EXT}/child", "reason": "HTTP 404"}]})
@@ -133,10 +150,180 @@ class TestRegistryDates(unittest.TestCase):
             read("avm/res/missing/x")
         with self.assertRaises(RuntimeError):
             read("../etc")
+        with self.assertRaises(RuntimeError):
+            read("avm/res/../x")
 
-    def test_flag_is_a_stream_gather_flag(self):
+    def test_a_200_that_is_not_a_tag_list_is_unread(self):
+        class Opener:
+            def open(self, req, timeout=None):
+                return io.BytesIO(b"<html>maintenance</html>")
+        tags = {"collected": True, "items": [
+            {"tag": f"{EXT}/0.4.0", "module": EXT, "version": "0.4.0",
+             "date": "2026-11-26T08:00:05Z"}]}
+        gather.add_registry_dates(tags, gather.bicep_registry_dates(opener=Opener()))
+        self.assertEqual(tags["publish_dates"]["modules_read"], 0)
+        self.assertEqual(tags["publish_dates"]["unread"],
+                         [{"module": EXT, "reason": "the answer is not a tag list"}])
+        self.assertNotIn("not_in_registry", tags["publish_dates"])
+
+    def test_429_stops_every_further_read(self):
+        calls = []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(req.full_url)
+                raise urllib.error.HTTPError(req.full_url, 429, "slow down", {},
+                                             io.BytesIO(b""))
+        tags = {"collected": True, "items": [
+            {"tag": f"avm/res/m{i}/x/0.1.0", "module": f"avm/res/m{i}/x",
+             "version": "0.1.0", "date": "2026-11-02T00:00:00Z"} for i in range(4)]}
+        gather.add_registry_dates(tags, gather.bicep_registry_dates(opener=Opener()))
+        self.assertEqual(len(calls), 1)
+        info = tags["publish_dates"]
+        self.assertEqual(info["stopped"], "rate limited (HTTP 429)")
+        self.assertEqual(len(info["unread"]), 4)
+
+    def test_timeouts_trip_the_breaker_after_five_in_a_row(self):
+        calls = []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(timeout)
+                raise urllib.error.URLError("timed out")
+        tags = {"collected": True, "items": [
+            {"tag": f"avm/res/m{i}/x/0.1.0", "module": f"avm/res/m{i}/x",
+             "version": "0.1.0", "date": "2026-11-02T00:00:00Z"} for i in range(9)]}
+        gather.add_registry_dates(tags, gather.bicep_registry_dates(opener=Opener()))
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(set(calls), {gather.REGISTRY_TIMEOUT_SECONDS})
+        self.assertEqual(tags["publish_dates"]["stopped"], "5 failures in a row")
+        self.assertEqual(len(tags["publish_dates"]["unread"]), 9)
+
+    def test_a_success_resets_the_breaker(self):
+        n = [0]
+
+        def registry(module):
+            n[0] += 1
+            if n[0] % 4 == 0:
+                return {"0.1.0": "2026-11-02T00:10:00Z"}
+            raise RuntimeError("HTTP 500")
+        tags = {"collected": True, "items": [
+            {"tag": f"avm/res/m{i}/x/0.1.0", "module": f"avm/res/m{i}/x",
+             "version": "0.1.0", "date": "2026-11-02T00:00:00Z"} for i in range(12)]}
+        gather.add_registry_dates(tags, registry)
+        self.assertEqual(n[0], 12)
+        self.assertNotIn("stopped", tags["publish_dates"])
+        self.assertEqual(tags["publish_dates"]["modules_read"], 3)
+
+    def test_overall_deadline(self):
+        t = [0.0]
+
+        def clock():
+            return t[0]
+
+        def registry(module):
+            t[0] += 100.0          # a stalled registry: 100 s a module
+            return {}
+        tags = {"collected": True, "items": [
+            {"tag": f"avm/res/m{i}/x/0.1.0", "module": f"avm/res/m{i}/x",
+             "version": "0.1.0", "date": "2026-11-02T00:00:00Z"} for i in range(10)]}
+        gather.add_registry_dates(tags, registry, deadline_seconds=300, clock=clock)
+        self.assertEqual(t[0], 300.0)
+        self.assertEqual(tags["publish_dates"]["stopped"], "deadline of 300s reached")
+        self.assertEqual(tags["publish_dates"]["modules_read"], 3)
+
+    def test_the_cap_never_drops_the_window_own_modules(self):
+        read = []
+
+        def registry(module):
+            read.append(module)
+            return {"0.1.0": "2026-11-02T00:10:00Z"}
+        before = {f"avm/res/a{i:03d}/x": {"last": {
+            "tag": f"avm/res/a{i:03d}/x/0.0.1", "version": "0.0.1",
+            "date": "2026-01-01T00:00:00Z"}, "versions": ["0.0.1"]} for i in range(401)}
+        tags = {"collected": True, "before": before, "items": [
+            {"tag": "avm/res/zzz/y/0.1.0", "module": "avm/res/zzz/y",
+             "version": "0.1.0", "date": "2026-11-02T00:00:00Z"}]}
+        gather.add_registry_dates(tags, registry, limit=400)
+        self.assertEqual(read[0], "avm/res/zzz/y")
+        self.assertEqual(len(read), 400)
+        self.assertEqual(tags["items"][0]["published_at"], "2026-11-02T00:10:00Z")
+        over = [u for u in tags["publish_dates"]["unread"]
+                if u["reason"] == "over the per-window limit"]
+        self.assertEqual(len(over), 2)
+
+    def test_a_re_push_is_never_a_publish_date(self):
+        # avm/res/key-vault/vault 0.1.0: tagged 2023-10-15, registry 2026-10-19;
+        # 0.13.3: committed 2025-08-22 13:05, pushed the next day (within 7 days)
+        kv = "avm/res/key-vault/vault"
+        tags = {"collected": True, "items": [
+            {"tag": f"{kv}/0.13.3", "module": kv, "version": "0.13.3",
+             "date": "2025-08-22T13:05:00Z"}],
+            "before": {kv: {"last": {"tag": f"{kv}/0.1.0", "version": "0.1.0",
+                                     "date": "2023-10-15T10:00:00Z"},
+                            "versions": ["0.1.0"]}}}
+        gather.add_registry_dates(tags, lambda m: {
+            "0.1.0": "2026-10-19T03:00:19Z", "0.13.3": "2025-08-23T11:39:00Z"})
+        item, last = tags["items"][0], tags["before"][kv]["last"]
+        self.assertEqual(item["published_at"], "2025-08-23T11:39:00Z")
+        self.assertNotIn("registry_repushed", item)
+        self.assertNotIn("published_at", last)
+        self.assertEqual((last["registry_created_at"], last["registry_repushed"]),
+                         ("2026-10-19T03:00:19Z", True))
+        self.assertEqual(tags["publish_dates"]["repushed"], [f"{kv}/0.1.0"])
+        # pushed before the tagging commit (more than an hour): not a publish date
+        tags = {"collected": True, "items": [dict(item, date="2025-08-25T00:00:00Z")]}
+        for k in ("published_at", "registry_created_at"):
+            tags["items"][0].pop(k, None)
+        gather.add_registry_dates(tags, lambda m: {"0.13.3": "2025-08-23T11:39:00Z"})
+        self.assertTrue(tags["items"][0]["registry_repushed"])
+
+    def test_flag_is_a_stream_gather_flag_of_a_single_repository_only(self):
         import schedule
-        self.assertIn("--registry-dates", schedule.BOOL_FLAGS)
+        base = {"version": 1, "workspace": ".", "streams": [
+            {"id": "a", "kind": "repo", "owner": "Azure", "repo": "x",
+             "gather_flags": ["--registry-dates"]}]}
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "streams.json")
+            with open(path, "w") as fh:
+                json.dump(base, fh)
+            cfg = schedule.load_streams(path)
+            self.assertEqual(cfg["streams"][0]["gather_flags"], ["--registry-dates"])
+            base["streams"][0] = {"id": "g", "kind": "manifest", "manifest": "g.json",
+                                  "gather_flags": ["--registry-dates"]}
+            with open(path, "w") as fh:
+                json.dump(base, fh)
+            with self.assertRaises(schedule.ConfigError) as cm:
+                schedule.load_streams(path)
+            self.assertIn("single-repository", str(cm.exception))
+
+    def test_gather_refuses_it_with_a_manifest(self):
+        with self.assertRaises(SystemExit), \
+                unittest.mock.patch("sys.stderr", io.StringIO()):
+            gather.parse_args(["--manifest", "m.json", "--store", "s.db",
+                               "--registry-dates"])
+
+    def test_the_seam_acquire_passes(self):
+        import argparse
+        self.assertIsNone(gather.registry_dates_seam(argparse.Namespace()))
+        self.assertIsNone(gather.registry_dates_seam(
+            argparse.Namespace(registry_dates=False)))
+        self.assertTrue(callable(gather.registry_dates_seam(
+            argparse.Namespace(registry_dates=True))))
+        # a manifest member never reads the registry, whatever the base args say
+        base = argparse.Namespace(registry_dates=True, clone_dir=None, owner=None,
+                                  repo=None, branches=None)
+        ns = gather._member_args(base, {"owner": "Azure", "repo": "r"},
+                                 "2026-11-01", "2026-11-30")
+        self.assertFalse(ns.registry_dates)
+        self.assertIsNone(gather.registry_dates_seam(ns))
+
+    def test_acquire_passes_the_seam_to_collect_module_notes(self):
+        src = open(os.path.join(os.path.dirname(gather.__file__), "gather.py")).read()
+        call = src[src.index("module_notes = collect_module_notes("):]
+        call = call[:call.index(")\n") + 2]
+        self.assertIn("registry_dates=registry_dates_seam(args)", call)
 
 
 def amended_window():
@@ -190,6 +377,22 @@ class TestLinkReadsEarlierTags(unittest.TestCase):
         row = newsletter._version_row(kv, b)
         self.assertEqual(row["before_window"]["version"], "0.3.0")
 
+    def test_release_on_outside_the_window(self):
+        b = tmc.enriched(amended_window())
+        # tagged 2026-05-02, the view is October
+        self.assertEqual(newsletter.release_on(b, tmc.KV, "0.3.0", "2026-05-02"),
+                         "published")
+        self.assertEqual(newsletter.release_on(b, tmc.KV, "0.3.0", "2026-09-30"),
+                         "published")
+        # before the tag existed: not known, never "declared, not published"
+        self.assertEqual(newsletter.release_on(b, tmc.KV, "0.3.0", "2026-04-30"),
+                         "unknown")
+        # an earlier version with no date kept: from the view's start only
+        self.assertEqual(newsletter.release_on(b, tmc.KV, "0.2.0", "2026-10-02"),
+                         "published")
+        self.assertEqual(newsletter.release_on(b, tmc.KV, "0.2.0", "2026-09-02"),
+                         "unknown")
+
     def test_train_release_status(self):
         b = tmc.enriched(amended_window())
         rel = link.train_released(b, {"id": "t105", "prs": [105],
@@ -199,6 +402,37 @@ class TestLinkReadsEarlierTags(unittest.TestCase):
                          [("0.3.0", "published_before_window", f"{tmc.KV}/0.3.0")])
         self.assertEqual(link.released_counts(rel),
                          {"modules": 0, "child_modules": 0, "versions": 0})
+
+
+class TestClaimsAndSocialPosts(unittest.TestCase):
+    """The claim check and the social drafts read published_before_window as
+    published: the record may say so, and no "not yet published" post."""
+
+    def test_claim_check(self):
+        import test_newsletter as tn
+        v = tn.view()
+        text_pub = "## Stories\n\n`avm/res/hci/cluster` 0.3.0 was published.\n"
+        text_not = "## Stories\n\n`avm/res/hci/cluster` 0.3.0 is not yet published.\n"
+        r = newsletter.state_claims([v], text_pub)["release_status_mismatch"]
+        self.assertEqual([x["view"] for x in r], ["declared_not_published"])
+        v["module_notes"]["tags"]["before"] = {"avm/res/hci/cluster": {
+            "last": {"tag": "avm/res/hci/cluster/0.3.0", "version": "0.3.0",
+                     "date": "2026-06-01T00:00:00Z"}, "versions": ["0.3.0"]}}
+        self.assertEqual(newsletter.state_claims([v], text_pub)
+                         ["release_status_mismatch"], [])
+        r = newsletter.state_claims([v], text_not)["release_status_mismatch"]
+        self.assertEqual([x["view"] for x in r], ["published"])
+
+    def test_social_post_of_a_version_published_earlier(self):
+        import test_newsletter as tn
+        v = tn.TestSocialPosts.v(None)
+        story = next(r for r in v["stories"]["all"] if r["id"] == "train-issue-5")
+        story["released"][0]["status"] = "published_before_window"
+        c = newsletter.social_candidates([v])
+        by = {p["story"]: p for p in c["posts"] if p["kind"] == "story"}
+        # no "merged, not yet published" post: it posts on its merge day
+        self.assertEqual((by["train-issue-5"]["day"], by["train-issue-5"]["trigger"]),
+                         ("2026-10-05", "merged_no_release"))
 
 
 class TestMergedViewKeepsBefore(unittest.TestCase):
@@ -242,6 +476,35 @@ class TestMergedViewKeepsBefore(unittest.TestCase):
         self.assertEqual([t["version"] for t in got["tags"]["items"]], ["0.4.0"])
         self.assertEqual(got["tags"]["publish_dates"]["modules_read"], 1)
 
+    def test_a_later_window_never_reports_a_tag_inside_the_view(self):
+        import graphstore
+        conn = graphstore.open_store()
+        graphstore.init_schema(conn)
+        x = "avm/res/x/y"
+        october = {"collected": True, "changelogs": [], "versions": [], "tags": {
+            "collected": True, "source": "clone", "items": [
+                {"tag": f"{x}/0.1.0", "module": x, "version": "0.1.0",
+                 "date": "2026-10-10T00:00:00Z", "date_source": "commit",
+                 "commit": "x1", "first": True}]}}
+        november = {"collected": True, "changelogs": [], "versions": [], "tags": {
+            "collected": True, "source": "clone", "items": [],
+            "before": {x: {"last": {"tag": f"{x}/0.1.0", "version": "0.1.0",
+                                    "date": "2026-10-10T00:00:00Z",
+                                    "date_source": "commit", "commit": "x1"},
+                           "versions": ["0.1.0"]}}}}
+        keys = {("2026-10-01", "2026-10-31"), ("2026-11-01", "2026-11-30")}
+        for (frm, to), value in zip(sorted(keys), (october, november)):
+            graphstore.set_window_facts(conn, "Azure", "r", frm, to,
+                                        {"module_notes": value})
+        got = extract._merged_module_notes(conn, "Azure", "r", keys, keys,
+                                           "2026-10-01", "2026-11-30")
+        self.assertEqual([t["version"] for t in got["tags"]["items"]], ["0.1.0"])
+        self.assertNotIn(x, got["tags"].get("before") or {})
+        # the November-only view still sees October's tag as before
+        got = extract._merged_module_notes(conn, "Azure", "r", keys, keys,
+                                           "2026-11-01", "2026-11-30")
+        self.assertEqual(got["tags"]["before"][x]["last"]["version"], "0.1.0")
+
 
 class TestModuleCounts(unittest.TestCase):
 
@@ -251,6 +514,23 @@ class TestModuleCounts(unittest.TestCase):
         self.assertFalse(newsletter.is_child_module("modules/x", {"modules/x"}))
         self.assertTrue(newsletter.is_child_module("modules/x/y", {"modules/x"}))
         self.assertFalse(newsletter.is_child_module(""))
+        self.assertTrue(newsletter.is_child_module("avm/ptn/a/b/c/d"))
+        self.assertFalse(newsletter.is_child_module("avm/ptn/a/b"))
+
+    def test_a_plain_parent_directory_makes_no_child(self):
+        # a non-AVM repository: `modules` is a directory, not a module
+        items = [{"module": "modules/storage", "version": "1.0.0"},
+                 {"module": "modules/network", "version": "1.1.0"}]
+        view = {"module_notes": {"tags": {"collected": True, "items": items}},
+                "module_changes": {"modules": [{"area": "modules"},
+                                               {"area": "modules/storage"}]}}
+        got = newsletter.version_tag_counts(view)
+        self.assertEqual((got["modules_released_top_level"],
+                          got["child_modules_released"]), (2, 0))
+        # a tagged parent (before the window) does make its nested module a child
+        view["module_notes"]["tags"]["before"] = {"modules": {"versions": ["0.1.0"]}}
+        got = newsletter.version_tag_counts(view)
+        self.assertEqual(got["child_modules_released"], 2)
 
     def test_counts_split(self):
         items = [{"module": EXT, "version": "0.4.0"},
@@ -265,11 +545,22 @@ class TestModuleCounts(unittest.TestCase):
 
     def test_numbers_section_carries_them(self):
         b = tmc.enriched()
+        b["module_notes"]["tags"]["items"].append(
+            {"tag": f"{tmc.HUB}/event-hub-endpoint/0.1.0",
+             "module": f"{tmc.HUB}/event-hub-endpoint", "version": "0.1.0",
+             "date": "2026-10-21T00:00:00Z", "date_source": "commit"})
         f = newsletter.section_numbers([b])
-        facts = f["facts"] if "facts" in f else f
-        text = json.dumps(facts)
-        self.assertIn("version_tags_top_level", text)
-        self.assertIn("child_modules_released", text)
+        facts = f["facts"]
+        if isinstance(facts, list):
+            facts = facts[0]
+        facts = facts.get("facts", facts)
+        self.assertEqual({k: facts[k] for k in (
+            "versions_published", "version_tags_top_level", "version_tags_child",
+            "modules_released", "modules_released_top_level",
+            "child_modules_released")},
+            {"versions_published": 3, "version_tags_top_level": 2,
+             "version_tags_child": 1, "modules_released": 3,
+             "modules_released_top_level": 2, "child_modules_released": 1})
 
     def test_released_counts(self):
         rel = [{"module": EXT, "version": "0.4.0", "status": "published"},

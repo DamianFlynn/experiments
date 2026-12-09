@@ -418,6 +418,11 @@ def load_streams(path):
         st["cadence"] = cadence
         st["gather_flags"] = _check_flags(s.get("gather_flags"),
                                           "{}: gather_flags".format(what))
+        if "--registry-dates" in st["gather_flags"] and s.get("kind") != "repo":
+            # a manifest's members are other repositories: their module paths
+            # must not be sent to a public registry on the strength of one flag
+            raise ConfigError("{}: gather_flags: --registry-dates is for a "
+                              "single-repository stream only".format(what))
         st["env"] = _check_env(s.get("env"), "{}: env".format(what))
         st["carry_previous_days"] = _int(
             s.get("carry_previous_days"), "{}: carry_previous_days".format(what),

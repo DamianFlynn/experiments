@@ -1740,7 +1740,8 @@ def _before_row(ctx, module):
     if not isinstance(last, dict) or not last.get("version"):
         return None
     return {k: last[k] for k in ("version", "tag", "date", "date_source",
-                                 "published_at") if last.get(k)}
+                                 "published_at", "registry_created_at",
+                                 "registry_repushed") if last.get(k)}
 
 
 def _bare_version(v):
@@ -2480,8 +2481,9 @@ def _module_entry(ctx, m, moves, bundle):
             row = {"version": t.get("version"), "tag": t.get("tag"),
                    "date": t.get("date"), "date_source": t.get("date_source"),
                    "commit": t.get("commit"), "first": t.get("first")}
-            if t.get("published_at"):
-                row["published_at"] = t["published_at"]
+            for k in ("published_at", "registry_created_at", "registry_repushed"):
+                if t.get(k):
+                    row[k] = t[k]
             if (t.get("module") or "") != d:
                 row["module"] = t.get("module")
             published.append(row)
@@ -3517,8 +3519,10 @@ def train_released(bundle, t):
                            "date": x.get("date"), "url": x.get("url")}
                     if x.get("registry"):
                         row["registry"] = x["registry"]
-                    if x.get("published_at"):
-                        row["published_at"] = x["published_at"]
+                    for k in ("published_at", "registry_created_at",
+                              "registry_repushed"):
+                        if x.get(k):
+                            row[k] = x[k]
                 elif earlier.get(_bare_version(version)) is not None:
                     # tagged before the window: published then, not now
                     b = earlier[_bare_version(version)]
