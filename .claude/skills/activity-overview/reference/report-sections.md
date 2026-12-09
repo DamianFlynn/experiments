@@ -317,11 +317,41 @@ work when `on_behalf_of` shows it).
    >    minor version bump of a 0.x module (0.12 → 0.13) is stated as exactly that: "the
    >    changelog declares it breaking; the version moved from 0.12.0 to 0.13.0". Call it
    >    the project's versioning convention ("a 0.x minor version may break") only when the
-   >    repository's own contribution docs say so — quote that sentence with its file. (For
-   >    Azure/bicep-registry-modules the October 2026 tree says the opposite: its pull
-   >    request template, `.github/pull_request_template.md`, reads "Breaking changes and I
-   >    have bumped the MAJOR version in `version.json`." — so state the two facts and do
-   >    not explain the difference.)
+   >    project's own rules say so — quote that sentence with its file. For the Azure
+   >    Verified Modules (Azure/bicep-registry-modules, and the AVM Terraform module
+   >    repositories) they do: the AVM specification SNFR17 "Semantic Versioning"
+   >    ([`docs/content/specs-defs/includes/shared/shared/non-functional/SNFR17.md`](https://github.com/Azure/Azure-Verified-Modules/blob/45e4d912b9483971fa56a491dfdb3c4cef92c9f1/docs/content/specs-defs/includes/shared/shared/non-functional/SNFR17.md)
+   >    in Azure/Azure-Verified-Modules, as of commit `45e4d91`, 30 January 2025) says
+   >    "Until first Major version `1.0.0` is released, given a version number X.Y.Z:
+   >    `X` Major version MUST NOT be bumped. `Y` Minor version MUST be bumped when
+   >    introducing breaking changes (which would normally bump Major after `1.0.0`
+   >    release) or feature updates", and "Releasing as version `0.1.0` initially and only
+   >    incrementing Minor and Patch versions allows the module owner to make breaking
+   >    changes more easily and frequently as it's still not an official Major/Stable
+   >    release." So a breaking change in a 0.x minor version of an AVM module is the
+   >    project's rule working as written, not a surprise and not a broken promise: write
+   >    it that way, quote the rule once (in the breaking-changes section, with the link
+   >    above), and never call it unexpected. The repository's pull request template line
+   >    ("Breaking changes and I have bumped the MAJOR version in `version.json`.") is a
+   >    checklist label that predates nothing in the rule; do not set it against the rule
+   >    or quote it as the policy. Any other repository: its own contribution docs, as
+   >    above, or the two facts only.
+   > 6c. *Before the month.* Where a module's row gives `before_window` (the newest
+   >    version the clone tagged before the window: version, tag, date, and
+   >    `published_at` when the registry was read), say where a reader upgrades from:
+   >    "from 0.3.8 (published 25 September 2025) to 0.4.0". A version whose status is
+   >    `published_before_window` was published before the month (its changelog entry was
+   >    only amended in it, for example with a deprecation note): never call it
+   >    "declared, not yet published". Date a version by `published_at` (the registry's
+   >    push time) when the row has it, else by the tag's `date` and say it is the tagged
+   >    commit's date.
+   > 6d. *Counting modules.* A child module (a module inside another module's folder,
+   >    `avm/res/<group>/<name>/<child>`) is published on its own but is normally used
+   >    through its parent. When the record counts modules or version tags, give the
+   >    top-level count first and the child-module count apart (the numbers fact
+   >    `version_tags_top_level` / `version_tags_child`, `modules_released_top_level` /
+   >    `child_modules_released`; per landed story `released_counts`): "64 versions of 50
+   >    modules, plus 64 versions of 63 child modules", never one sum as "modules".
    > 7. *Fairness.* Quote requests and answers in context: a short answer ("Agreed, no need
    >    for both.") comes with what it agreed to and what changed as a result. Do not let the
    >    choice of quotes suggest the work was compromised, rushed or watered down unless the

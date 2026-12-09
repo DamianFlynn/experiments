@@ -101,7 +101,8 @@ CADENCES = ("weekly", "monthly")
 BOOL_FLAGS = frozenset((
     "--structural-iac", "--no-iac-build", "--no-pr-history", "--no-pr-checks",
     "--no-project-board", "--no-newcomers", "--no-affiliation",
-    "--no-workflows", "--no-releases", "--people-offline", "--no-clone"))
+    "--no-workflows", "--no-releases", "--people-offline", "--no-clone",
+    "--registry-dates"))
 VALUE_FLAGS = frozenset(("--branches", "--people-refresh-days", "--affiliation"))
 
 # Env names a stream may set for its gather: the skill's own knobs and the

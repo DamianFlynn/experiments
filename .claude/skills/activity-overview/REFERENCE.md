@@ -101,6 +101,18 @@ content implies, and a person no contribution references any more is deleted (#1
 `STORE.md` "Record-derived edges"). `touches` and symbol moves are never deleted. `gather` prints what it retracted and keeps it in `meta.retractions:<project>/<repo>`
 (`STORE.md` "Current-state edges").
 
+**Registry publish dates (`--registry-dates`).** A lightweight tag holds no date of its
+own, so a version tag's `date` is the tagged commit's (`date_source: commit`), and
+Azure/bicep-registry-modules publishes no GitHub releases. With `--registry-dates` the
+gather asks the public Bicep registry's catalog
+(`https://mcr.microsoft.com/api/v1/catalog/bicep/<module>/tags`, unauthenticated, no token
+is ever sent there) once per module of the window (at most 400) and sets `published_at`, the
+registry's push time, on every version tag of the window and on each module's last tag
+before it (`module_notes.tags.before`). A module the registry does not answer for is listed
+in `tags.publish_dates.unread`, never guessed. A stream adds it with `"gather_flags":
+["--registry-dates"]`. About 0.4 s a module: one to two minutes for a month of the AVM
+Bicep repository.
+
 **Whole-tree module graph (`--structural-iac`).** By default a single-repo gather builds
 IaC edges only for the areas changed in the window, and only with the `bicep`/`terraform`
 CLIs. `gather.py ... --structural-iac` also scans every tracked Terraform module dir and

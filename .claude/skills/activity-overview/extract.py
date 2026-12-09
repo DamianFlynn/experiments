@@ -1449,6 +1449,7 @@ def _merged_module_notes(conn, project, repo, overlapping, recorded, ts_from,
 
     merged = {"changelogs": {}, "versions": {}, "unread": {}}
     tags, tagless, tag_source = {}, [], None
+    before, earlier_items, publish = {}, [], []
     for k, v in values.items():
         for field in merged:
             for item in v.get(field) or []:
@@ -1461,8 +1462,31 @@ def _merged_module_notes(conn, project, repo, overlapping, recorded, ts_from,
             for item in t.get("items") or []:
                 if inside(item):
                     tags.setdefault(item.get("tag"), item)
+                elif isinstance(item, dict) and not graphstore.ts_in_window(
+                        item.get("date"), ts_from, None):
+                    earlier_items.append(item)
+            # `values` is in window order: the earliest window's view of
+            # "before" is the widest; a later window only adds modules
+            for module, b in (t.get("before") or {}).items():
+                if module not in before and isinstance(b, dict):
+                    before[module] = {"last": b.get("last"),
+                                      "versions": list(b.get("versions") or [])}
+            if t.get("publish_dates"):
+                publish.append(t["publish_dates"])
         else:
             tagless.append({"from": k[0], "to": k[1]})
+    # a gathered window's tags dated before the view's start are "before" too
+    for item in sorted(earlier_items, key=lambda i: (str(i.get("date") or ""),
+                                                     str(i.get("tag") or ""))):
+        module = item.get("module") or ""
+        b = before.setdefault(module, {"last": None, "versions": []})
+        last = b.get("last") or {}
+        if str(item.get("date") or "") >= str(last.get("date") or ""):
+            b["last"] = {key: item[key] for key in (
+                "tag", "version", "date", "date_source", "commit", "published_at")
+                if key in item}
+        if item.get("version") not in b["versions"]:
+            b["versions"].append(item.get("version"))
 
     def ordered(items):
         return sorted(items, key=lambda i: (str(i.get("date") or ""),
@@ -1478,6 +1502,20 @@ def _merged_module_notes(conn, project, repo, overlapping, recorded, ts_from,
         out["tags"] = {"collected": True, "source": tag_source or "clone",
                        "items": sorted(tags.values(), key=lambda i: (
                            str(i.get("date") or ""), str(i.get("tag") or "")))}
+        # only the modules the view's own items or changes name
+        if before:
+            out["tags"]["before"] = {m: before[m] for m in sorted(before)}
+        if publish:
+            info = {"source": "registry", "registry": publish[0].get("registry"),
+                    "modules_read": max(p.get("modules_read") or 0 for p in publish)}
+            unread = {(u.get("module"), u.get("reason")) for p in publish
+                      for u in p.get("unread") or []}
+            if unread:
+                info["unread"] = [{"module": a, "reason": b} for a, b in sorted(unread)]
+            missing = sorted({x for p in publish for x in p.get("not_in_registry") or []})
+            if missing:
+                info["not_in_registry"] = missing
+            out["tags"]["publish_dates"] = info
         if tagless:
             out["tags"]["windows_without_tags"] = tagless
     if merged["unread"]:

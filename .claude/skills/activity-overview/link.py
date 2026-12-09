@@ -1698,6 +1698,10 @@ class _ModuleCtx:
         # a roll-up where some gathered window listed no tags: a version
         # without a tag in the view may have been tagged in such a window
         self.tags_partial = bool(tags.get("windows_without_tags"))
+        # the clone's tags of the view's modules from before the view (gather
+        # parse_version_tags `before`): absent in a store gathered earlier
+        self.before = {k: v for k, v in (tags.get("before") or {}).items()
+                       if isinstance(v, dict)}
 
     def kind(self, area):
         """module_kind of an area over every path of the view (memoised)."""
@@ -1726,6 +1730,17 @@ class _ModuleCtx:
         if path:
             out["path"] = path
         return out
+
+
+def _before_row(ctx, module):
+    """{version, tag, date, date_source, [published_at]} of the newest tag of
+    `module` dated before the view, or None (no such tag, or a store gathered
+    before the clone's earlier tags were kept)."""
+    last = (ctx.before.get(module) or {}).get("last")
+    if not isinstance(last, dict) or not last.get("version"):
+        return None
+    return {k: last[k] for k in ("version", "tag", "date", "date_source",
+                                 "published_at") if last.get(k)}
 
 
 def _bare_version(v):
@@ -2438,13 +2453,25 @@ def _module_entry(ctx, m, moves, bundle):
         # declared earlier, or the module keeps no changelog).
         tagged = {_bare_version(t.get("version")) for t in own_tags}
         declared_v = {_bare_version(v) for v in cl_versions}
+        # a version tagged BEFORE the window is published, not "declared,
+        # not published": a changelog entry amended in the window (a
+        # deprecation note added to the last version) declares no new release
+        earlier = {_bare_version(x) for x in
+                   (ctx.before.get(d) or {}).get("versions") or []}
         not_published = [v for v in cl_versions
                          if _is_release_version(v)
-                         and _bare_version(v) not in tagged]
+                         and _bare_version(v) not in tagged
+                         and _bare_version(v) not in earlier]
+        before_tagged = [v for v in cl_versions
+                         if _is_release_version(v)
+                         and _bare_version(v) not in tagged
+                         and _bare_version(v) in earlier]
         not_declared = [t.get("version") for t in own_tags
                         if _bare_version(t.get("version")) not in declared_v]
         if not_published and not ctx.tags_partial:
             versions["declared_not_published"] = not_published
+        if before_tagged:
+            versions["published_before_window"] = list(dict.fromkeys(before_tagged))
         if not_declared:
             versions["published_not_declared"] = not_declared
     if m["_tags"]:
@@ -2453,6 +2480,8 @@ def _module_entry(ctx, m, moves, bundle):
             row = {"version": t.get("version"), "tag": t.get("tag"),
                    "date": t.get("date"), "date_source": t.get("date_source"),
                    "commit": t.get("commit"), "first": t.get("first")}
+            if t.get("published_at"):
+                row["published_at"] = t["published_at"]
             if (t.get("module") or "") != d:
                 row["module"] = t.get("module")
             published.append(row)
@@ -2462,6 +2491,17 @@ def _module_entry(ctx, m, moves, bundle):
                                              "refs/tags/" + (t.get("tag") or "")))
                 first_version = first_version or t.get("version")
         versions["published"] = published
+    # the last version of the module (and of each child module the window
+    # tagged or declared) published before the window: where a reader
+    # upgrades FROM
+    last = _before_row(ctx, d)
+    if last:
+        versions["before_window"] = last
+    kids = sorted({x.get("module") for x in (versions.get("published") or [])
+                   + changelog if x.get("module") and x.get("module") != d})
+    kid_rows = [dict(_before_row(ctx, k), module=k) for k in kids if _before_row(ctx, k)]
+    if kid_rows:
+        versions["child_before_window"] = kid_rows
     if kind in ("module",) and area == "main.tf":
         rel = [_release_row(r, tag="tag_name", published_at="published_at",
                             url="url") for r in bundle.get("releases", [])]
@@ -3468,6 +3508,7 @@ def train_released(bundle, t):
                                 "date": None, "url": e.get("url")})
                 continue
             tags = {_bare_version(x.get("version")): x for x in published}
+            earlier = _earlier_tags(bundle, key)
             for version in mine:
                 x = tags.get(_bare_version(version))
                 if x is not None:
@@ -3476,6 +3517,17 @@ def train_released(bundle, t):
                            "date": x.get("date"), "url": x.get("url")}
                     if x.get("registry"):
                         row["registry"] = x["registry"]
+                    if x.get("published_at"):
+                        row["published_at"] = x["published_at"]
+                elif earlier.get(_bare_version(version)) is not None:
+                    # tagged before the window: published then, not now
+                    b = earlier[_bare_version(version)]
+                    row = {"module": key, "version": version,
+                           "status": "published_before_window",
+                           "tag": b.get("tag"), "date": b.get("date"),
+                           "url": e.get("url") if not child else module_url(bundle, key)}
+                    if b.get("published_at"):
+                        row["published_at"] = b["published_at"]
                 else:
                     row = {"module": key, "version": version,
                            "status": "declared_not_published" if tags_ok else "unknown",
@@ -3485,6 +3537,31 @@ def train_released(bundle, t):
                 if child:
                     row["child_of"] = area
                 out.append(row)
+    return out
+
+
+def released_counts(rel):
+    """How many modules a landed train released in the window, top-level
+    and child modules apart (a child module is published on its own but
+    normally consumed through its parent): {modules, child_modules,
+    versions} over the `published` rows of train_released. Pure."""
+    pub = [r for r in rel or [] if r.get("status") == "published"]
+    return {"modules": len({r.get("module") for r in pub if not r.get("child_of")}),
+            "child_modules": len({r.get("module") for r in pub if r.get("child_of")}),
+            "versions": len({(r.get("module"), r.get("version")) for r in pub})}
+
+
+def _earlier_tags(bundle, module):
+    """{bare version: {tag, date, [published_at]}} of every version of
+    `module` the clone tagged before the view (module_notes.tags.before);
+    only the newest carries its tag and dates, the rest {}."""
+    b = ((((bundle.get("module_notes") or {}).get("tags") or {}).get("before")
+          or {}).get(module) or {})
+    out = {_bare_version(v): {} for v in b.get("versions") or []}
+    last = b.get("last") or {}
+    if last.get("version"):
+        out[_bare_version(last["version"])] = {
+            k: last[k] for k in ("tag", "date", "published_at") if last.get(k)}
     return out
 
 
@@ -4506,6 +4583,7 @@ def build_story_list(bundle):
             rel = train_released(bundle, t)
             if rel:
                 row["released"] = rel
+                row["released_counts"] = released_counts(rel)
         rows.append(row)
     if not rows and not excluded:
         return bundle
