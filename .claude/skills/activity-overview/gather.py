@@ -2417,6 +2417,11 @@ class RegistryRateLimited(RuntimeError):
     """The registry answered 429: every further request is stopped."""
 
 
+class RegistryNotFound(RuntimeError):
+    """The registry answered 404: it does not hold the module. An answer, not
+    a failure: it never counts toward the breaker."""
+
+
 def parse_registry_catalog(text):
     """{version: UTC timestamp} from a registry catalog answer (a JSON list of
     {name, createdDate}), or None when the answer is not such a list (an
@@ -2460,6 +2465,8 @@ def bicep_registry_dates(opener=None, timeout=REGISTRY_TIMEOUT_SECONDS):
             exc.close()
             if exc.code == 429:
                 raise RegistryRateLimited("HTTP 429") from None
+            if exc.code == 404:
+                raise RegistryNotFound("HTTP 404") from None
             raise RuntimeError("HTTP {}".format(exc.code)) from None
         except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
             raise RuntimeError(str(exc).splitlines()[0] if str(exc) else
@@ -2503,8 +2510,10 @@ def add_registry_dates(tags, registry_dates, registry=BICEP_REGISTRY_HOST,
     REGISTRY_PUBLISH_TOLERANCE after the tag's own `date` — else the row gets
     `registry_repushed: true` (a later re-push, not the first publish). The
     window's own modules are read first (the cap never drops them); the reads
-    stop at the deadline, after `failures_max` failures in a row, or on a 429,
-    and every module not read is listed with the reason."""
+    stop at the deadline, after `failures_max` failures in a row (5xx,
+    timeouts, connection errors, unreadable answers; a 404 is an answer and
+    resets the count), or on a 429, and every module not read is listed with
+    the reason."""
     read, over = _registry_order(tags, limit)
     dates, unread, stopped = {}, [], None
     started, failures = clock(), 0
@@ -2521,6 +2530,9 @@ def add_registry_dates(tags, registry_dates, registry=BICEP_REGISTRY_HOST,
             failures = 0
         except RegistryRateLimited as exc:
             stopped = "rate limited ({})".format(exc)
+            unread.append({"module": module, "reason": str(exc)})
+        except RegistryNotFound as exc:
+            failures = 0          # the registry answered: it is up
             unread.append({"module": module, "reason": str(exc)})
         except RuntimeError as exc:
             failures += 1

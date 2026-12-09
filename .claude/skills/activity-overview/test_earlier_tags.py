@@ -199,6 +199,30 @@ class TestRegistryDates(unittest.TestCase):
         self.assertEqual(tags["publish_dates"]["stopped"], "5 failures in a row")
         self.assertEqual(len(tags["publish_dates"]["unread"]), 9)
 
+    def test_a_404_is_an_answer_not_a_failure(self):
+        # five modules the registry does not hold, then real ones
+        calls = []
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(req.full_url)
+                if "/absent" in req.full_url:
+                    raise urllib.error.HTTPError(req.full_url, 404, "nf", {},
+                                                 io.BytesIO(b""))
+                return io.BytesIO(json.dumps([{"name": "0.1.0", "createdDate":
+                                               "2026-11-02T00:10:00Z"}]).encode())
+        items = [{"tag": f"avm/res/absent{i}/x/0.1.0", "module": f"avm/res/absent{i}/x",
+                  "version": "0.1.0", "date": "2026-11-02T00:00:00Z"} for i in range(6)]
+        items += [{"tag": "avm/res/real/x/0.1.0", "module": "avm/res/real/x",
+                   "version": "0.1.0", "date": "2026-11-02T00:00:00Z"}]
+        tags = {"collected": True, "items": items}
+        gather.add_registry_dates(tags, gather.bicep_registry_dates(opener=Opener()))
+        self.assertEqual(len(calls), 7)
+        self.assertNotIn("stopped", tags["publish_dates"])
+        self.assertEqual(tags["items"][-1]["published_at"], "2026-11-02T00:10:00Z")
+        self.assertEqual([u["reason"] for u in tags["publish_dates"]["unread"]],
+                         ["HTTP 404"] * 6)
+
     def test_a_success_resets_the_breaker(self):
         n = [0]
 
@@ -294,9 +318,9 @@ class TestRegistryDates(unittest.TestCase):
                                   "gather_flags": ["--registry-dates"]}
             with open(path, "w") as fh:
                 json.dump(base, fh)
-            with self.assertRaises(schedule.ConfigError) as cm:
-                schedule.load_streams(path)
-            self.assertIn("single-repository", str(cm.exception))
+            cfg = schedule.load_streams(path)
+            self.assertIn("single-repository", cfg["streams"][0]["config_error"])
+            self.assertEqual(cfg["streams"][0]["gather_flags"], [])
 
     def test_gather_refuses_it_with_a_manifest(self):
         with self.assertRaises(SystemExit), \
