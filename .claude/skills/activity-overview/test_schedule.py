@@ -3889,7 +3889,9 @@ class TestOwnersStreams(unittest.TestCase):
 
     def test_group_manifests(self):
         import manifest
-        want = {"enterprise-lz": ["Azure/Enterprise-Scale", "Azure/alz-bicep-accelerator"],
+        want = {"enterprise-lz": ["Azure/Enterprise-Scale", "Azure/alz-bicep-accelerator",
+                                  "Azure/Azure-Landing-Zones",
+                                  "Azure/Azure-Landing-Zones-Library"],
                 "ai-lz": ["Azure/AI-Landing-Zones", "Azure/agent-landing-zone",
                           "Azure-Samples/ai-hub-gateway-solution-accelerator"]}
         for sid, slugs in want.items():
