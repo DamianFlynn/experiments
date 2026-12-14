@@ -271,6 +271,13 @@ class TestSliceCommitUrl(unittest.TestCase):
         self.assertEqual(s["commits"][0]["url"],
                          "https://github.com/o/r/commit/" + "e" * 40)
 
+    def test_manifest_member_url_has_no_project_segment(self):
+        # a manifest member's view: owner is the project, repo is `Org/name`
+        s = link.slice_train(self._bundle({"owner": "proj", "repo": "Org/name"}),
+                             "train-pr-1")
+        self.assertEqual(s["commits"][0]["url"],
+                         "https://github.com/Org/name/commit/" + "e" * 40)
+
     def test_url_built_like_feature_deltas(self):
         import derive
         for meta in ({"owner": "o", "repo": "r"}, {}):

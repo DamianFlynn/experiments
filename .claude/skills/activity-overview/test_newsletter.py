@@ -1627,6 +1627,11 @@ class TestWorkPackage(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d, "rows", "theme-ci.json")))
             batch = open(os.path.join(d, "batches", "stories-01", "BATCH.md")).read()
             self.assertIn("--check-story", batch)
+            # the check is one command on the story file as written: no shell
+            # text tool (a key with `/` in it broke the sed address)
+            self.assertNotIn("sed ", batch)
+            self.assertIn("link.py {0}/slices/train-issue-5.slice.json --check-story "
+                          "{0}/out/train-issue-5.story.md`".format(d), batch)
             self.assertIn("**Landed — ", batch)
             brief = open(os.path.join(d, "batches", "stories-01", "STORY_BRIEF.md")).read()
             self.assertIn("Stories (the story brief)", brief)

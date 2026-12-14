@@ -51,6 +51,10 @@ def classify_artifact_path(path):
 def _commit_url(bundle, sha):
     meta = bundle.get("meta", {})
     owner, repo = meta.get("owner"), meta.get("repo")
+    if repo and "/" in repo:
+        # a manifest member's view: `repo` is already `Org/name` and `owner`
+        # is the project, which is not part of the repository's address
+        return f"https://github.com/{repo}/commit/{sha}"
     if owner and repo:
         return f"https://github.com/{owner}/{repo}/commit/{sha}"
     return f"https://github.com/commit/{sha}"
