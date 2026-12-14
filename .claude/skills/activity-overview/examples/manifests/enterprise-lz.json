@@ -14,6 +14,16 @@
       "owner": "Azure",
       "repo": "alz-bicep-accelerator",
       "branch": "main"
+    },
+    {
+      "owner": "Azure",
+      "repo": "Azure-Landing-Zones",
+      "branch": "main"
+    },
+    {
+      "owner": "Azure",
+      "repo": "Azure-Landing-Zones-Library",
+      "branch": "main"
     }
   ],
   "affiliation": {

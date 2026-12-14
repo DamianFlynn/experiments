@@ -98,10 +98,10 @@ Per stream:
 | `avm-tf` — AVM Terraform | manifest (`avm-tf/manifest.json`, from `manifest_from_index.py`) | the AVM Terraform module repositories | monthly | one, all members |
 | `bicep` — Bicep | repo | `Azure/bicep` | weekly + monthly | one |
 | `deployment-stacks` — Deployment stacks | repo | `Azure/deployment-stacks` | monthly | one |
-| `enterprise-lz` — Enterprise Landing Zones | manifest ([`examples/manifests/enterprise-lz.json`](../examples/manifests/enterprise-lz.json)) | `Azure/Enterprise-Scale`, `Azure/alz-bicep-accelerator` | monthly | one per group |
+| `enterprise-lz` — Enterprise Landing Zones | manifest ([`examples/manifests/enterprise-lz.json`](../examples/manifests/enterprise-lz.json)) | `Azure/Enterprise-Scale`, `Azure/alz-bicep-accelerator`, `Azure/Azure-Landing-Zones` (the issues), `Azure/Azure-Landing-Zones-Library` (the policy library between the first two) | monthly | one per group |
 | `ai-lz` — AI Landing Zones | manifest ([`examples/manifests/ai-lz.json`](../examples/manifests/ai-lz.json)) | `Azure/AI-Landing-Zones`, `Azure/agent-landing-zone`, `Azure-Samples/ai-hub-gateway-solution-accelerator` | monthly | one per group |
 
-All seven new repositories' default branch is `main`, which the group manifests also name.
+All nine new repositories' default branch is `main`, which the group manifests also name.
 The AI group's home organisations include `Azure-Samples` (stream `home` and manifest
 `affiliation`).
 
@@ -1093,6 +1093,21 @@ Add an entry to `streams[]` (for a manifest stream, write the manifest first), r
 `schedule.py check`, `--dry-run --stream ID`, then backfill its history with
 `--backfill YYYY-MM..YYYY-MM --stream ID`. From the next night it is gathered with the
 others. To pause one, set `"enabled": false` (its stores and status stay).
+
+**Adding a repository to a manifest stream.** Add it to the stream's `manifest.json` on the
+machine (the copies under `examples/` are not read by the job). From the next night the
+current month holds it, and during the re-gather days the previous month does too. Two
+things to settle first:
+
+- *Earlier months.* `--backfill` gathers **every** member of the month again, so the
+  existing members' records move to today's titles, labels and states. To add only the new
+  members to a month that already holds the others, gather with `--manifest … --resume` on a
+  copy of the store: members already `ok` for the window are skipped. Leave alone the store
+  of a month whose issue is minted and not yet released: a reader that lists the
+  repositories from the store would count the new ones too, and disagree with the issue.
+- *Social drafts.* A manifest stream's `social` settings apply to every member (§13b), so a
+  new member's releases and weeks are drafted from the next night. Set the stream's
+  `"social": {"enabled": false}` to prevent that; there is no per-member switch.
 
 ## 16. Disk growth
 
