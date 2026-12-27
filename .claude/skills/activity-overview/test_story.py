@@ -738,13 +738,36 @@ class TestEvidenceCheck(unittest.TestCase):
             fh.write(f"Opened at {URL}/pull/1.\n\nWhere it stands: #1 is open.")
         with open(bad, "w") as fh:
             fh.write(f"See {URL}/pull/2.")
-        for path, code in ((good, 0), (bad, 1)):
+        # a work package's story file: the story between its two markers
+        marked, marked_bad = os.path.join(tmp, "marked.md"), os.path.join(tmp, "marked_bad.md")
+        with open(marked, "w") as fh:
+            fh.write("<!-- story: Org/name#train-pr-1 -->\n" + open(good).read()
+                     + "\n<!-- /story -->\n")
+        with open(marked_bad, "w") as fh:
+            fh.write("<!-- story: train-pr-1 -->\n" + open(bad).read()
+                     + "\n<!-- /story -->\n")
+        for path, code in ((good, 0), (bad, 1), (marked, 0), (marked_bad, 1)):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
                 with self.assertRaises(SystemExit) as cm:
                     link.main([sp, "--check-story", path])
             self.assertEqual(cm.exception.code, code)
             self.assertEqual(json.loads(out.getvalue())["ok"], code == 0)
+
+
+class TestStoryBetweenMarkers(unittest.TestCase):
+    def test_one_marked_story_loses_its_marker_lines(self):
+        body = "**Landed — A thing**\n\nText.\n\nWhat landed: #1 merged."
+        for key in ("train-pr-1", "Org/name#train-pr-1"):
+            text = "<!-- story: {} -->\n{}\n<!-- /story -->\n".format(key, body)
+            self.assertEqual(link.story_between_markers(text), body)
+
+    def test_other_text_is_returned_unchanged(self):
+        for text in ("plain story", "",
+                     "intro\n<!-- story: a -->\nx\n<!-- /story -->\n",
+                     "<!-- story: a -->\nx\n<!-- /story -->\n"
+                     "<!-- story: b -->\ny\n<!-- /story -->\n"):
+            self.assertEqual(link.story_between_markers(text), text)
 
 
 # --- docs contract ---------------------------------------------------------------
