@@ -335,7 +335,7 @@ with no ownership signal; validate refuses an unknown key or event kind, and
 window's fact is self-contained: `start_state`, the complete ownership state at its
 start, so any day's state is a replay of that window alone; a fact gathered before it
 is known for its own end day only until rewritten, offline, with
-`gather.py ... --recompute-ownership`). `linked_items` (the issues / PRs the window's records link that are not its records, with title, type, state and dates when gathered: `gather.collect_linked_items`, BUNDLE.md "What a story can name"; per window only, a new fact key). Gathered with the people registry
+`gather.py ... --recompute-ownership`). `linked_items` (the issues / PRs the window's records link that are not its records, with title, type, state and dates when gathered: `gather.collect_linked_items`, BUNDLE.md "What a story can name"; per window only, a new fact key). `repository` (pull requests turned off, issues on or off, archived, last push, as read when GitHub refused the window's PR listing: `gather.repository_without_pulls`, BUNDLE.md "`repository`"; only such a window has it). Gathered with the people registry
 (`--people`, a JSON file outside the store, BUNDLE.md "The people registry"), each entry
 also records the labels used for that window from it: the display `name`, `maintainer`,
 `maintainer_signal` and `maintainer_status` (the role's lifecycle at gather time: active /

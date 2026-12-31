@@ -1867,6 +1867,11 @@ def _fact_shape_problem(key, value):
         if not _typed(value, LINKED_ITEMS_SHAPE) or any(
                 it.get("type") not in ("issue", "pr") for it in value.get("items") or []):
             return "linked_items holds a field of a shape gather does not write"
+    if ok and key == "repository":
+        if value.get("pull_requests_enabled") is not False or not all(
+                isinstance(value.get(k), bool) for k in ("archived", "disabled")):
+            return ("repository is not the fact gather writes (pull_requests_enabled "
+                    "false, archived and disabled booleans)")
     if ok and key == "module_ownership":
         why = _module_ownership_problem(value)
         if why:

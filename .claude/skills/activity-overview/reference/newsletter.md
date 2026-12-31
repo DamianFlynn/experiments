@@ -300,7 +300,11 @@ the theme by a link to one of its PRs — then the plumbing stories in full unde
 `###` heading (`### <title_hint>`), then the counts (`share`, `by_class`). Themes from the view
 carry `subjects`, `issues`, `paths` / `paths_more` and `evidence_counts`.
 
-**By the numbers** — `facts` and every `coverage` note.
+**By the numbers** — `facts` and every `coverage` note. A repository in
+`repositories_without_pull_requests` takes no pull requests (GitHub reports them turned
+off): say so, with whether it is archived and its last push, and that its work is counted
+from commits, releases and tags only. Never say when pull requests were turned off: the
+fact does not know.
 
 ## Voice
 

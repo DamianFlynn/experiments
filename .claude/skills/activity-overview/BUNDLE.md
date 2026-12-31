@@ -781,6 +781,30 @@ A view of exactly a gathered window carries the stored value verbatim (`validate
 window overlapping it (the label is the answer when that window was gathered), recomputes
 `unknown` / `not_checked` and adds `windows` and `covers_view`.
 
+### `repository` (raw, from the store)
+
+Only for a repository whose pull requests are turned off: GitHub answers 404 on
+`/pulls` while the repository reads with `has_pull_requests: false`. gather
+(`repository_without_pulls`) then gathers the member without PRs, so commits, releases,
+tags, issues (when on) and structure still fold, and records what the repository said
+when it was read:
+
+```json
+{"pull_requests_enabled": false, "issues_enabled": false, "archived": false,
+ "disabled": false, "visibility": "public", "created_at": "2025-07-07T11:09:07Z",
+ "pushed_at": "2026-12-19T01:09:53Z", "default_branch": "main",
+ "pull_requests_disabled_since": null, "read_at": "2027-01-01T02:41:10Z"}
+```
+
+`pull_requests_disabled_since` is always `null`: GitHub does not date the setting, so
+a reader can say only that pull requests were off when the repository was read. A
+per-window fact; a view that is not exactly one gathered window takes the latest
+window overlapping it, as for the structure, so a repository whose pull requests are
+turned back on loses the fact with its next gather. Any other PR-listing failure,
+and a 404 on the repository itself, still fails the member. The newsletter outline
+carries it in `numbers.repositories_without_pull_requests`, a coverage note, and
+`pull_requests_enabled: false` in that repository's numbers facts.
+
 ### `prior_activity` (raw, from the store)
 
 Only when the view's `newcomers` names a first-ever or returning contributor: what the

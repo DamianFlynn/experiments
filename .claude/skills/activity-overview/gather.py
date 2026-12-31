@@ -10648,6 +10648,40 @@ def _github_remote_url(owner, repo):
     return f"https://github.com/{owner}/{repo}.git"
 
 
+def repository_without_pulls(api, token, failure, clock=None):
+    """The per-window fact `repository` for a repository whose PR listing
+    `failure` (the SystemExit http_get_json raised) refused, or `failure`
+    itself raised again.
+
+    GitHub answers 404 on /pulls of a repository with pull requests turned
+    off (`has_pull_requests` false) while the repository reads. Only that
+    case is tolerated: a failure that is not a 404 on `api`/pulls, a 404 on
+    the repository itself (gone, renamed away, no access) and a repository
+    that says its pull requests are on all fail the member as before.
+
+    Returns {pull_requests_enabled: False, issues_enabled, archived,
+    disabled, visibility, created_at, pushed_at, default_branch,
+    pull_requests_disabled_since, read_at}. GitHub does not date the
+    setting, so `pull_requests_disabled_since` is None: a reader can say
+    only that pull requests were off when the repository was read."""
+    if not str(failure).startswith("error: GitHub API 404 for {}/pulls?".format(api)):
+        raise failure
+    raw, _status = http_get_json(api, token, allow_404=True)
+    if raw is None or not isinstance(raw, dict) or raw.get("has_pull_requests") is not False:
+        raise failure
+    clock = clock or (lambda: datetime.datetime.now(datetime.timezone.utc))
+    return {"pull_requests_enabled": False,
+            "issues_enabled": raw.get("has_issues"),
+            "archived": bool(raw.get("archived")),
+            "disabled": bool(raw.get("disabled")),
+            "visibility": raw.get("visibility"),
+            "created_at": raw.get("created_at"),
+            "pushed_at": raw.get("pushed_at"),
+            "default_branch": raw.get("default_branch"),
+            "pull_requests_disabled_since": None,
+            "read_at": clock().strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
 def acquire(args, env):
     if not (args.owner and args.repo and getattr(args, "from") and args.to):
         sys.stderr.write("error: --owner --repo --from --to are required\n")
@@ -10889,15 +10923,29 @@ def acquire(args, env):
 
     get_page = _paginated(token)
     api = f"https://api.github.com/repos/{owner}/{repo}"
-    # Closed PRs (merged + rejected) bounded by update time, as in Phase 1...
-    raw_closed = fetch_until(
-        get_page,
-        f"{api}/pulls?state=closed&sort=updated&direction=desc&per_page=100",
-        lambda page: bool(page) and page[-1].get("updated_at", "")[:10] >= frm[:10],
-    )
-    # ...plus all currently-open PRs (these feed in_flight / next_candidates).
-    raw_open = fetch_all(
-        get_page, f"{api}/pulls?state=open&sort=updated&direction=desc&per_page=100")
+    # A repository with pull requests turned off answers 404 on /pulls while
+    # the repository itself reads (repository_without_pulls): it is gathered
+    # without PRs and the per-window fact `repository` says why. Any other
+    # failure, a 404 on the repository itself included, fails as before.
+    repository = None
+    try:
+        # Closed PRs (merged + rejected) bounded by update time, as in Phase 1...
+        raw_closed = fetch_until(
+            get_page,
+            f"{api}/pulls?state=closed&sort=updated&direction=desc&per_page=100",
+            lambda page: bool(page) and page[-1].get("updated_at", "")[:10] >= frm[:10],
+        )
+        # ...plus all currently-open PRs (these feed in_flight / next_candidates).
+        raw_open = fetch_all(
+            get_page, f"{api}/pulls?state=open&sort=updated&direction=desc&per_page=100")
+    except SystemExit as exc:
+        repository = repository_without_pulls(api, token, exc)
+        raw_closed, raw_open = [], []
+        sys.stderr.write(
+            "note: {}/{}: pull requests are turned off (has_pull_requests false, "
+            "/pulls answers 404): gathered without PRs; archived {}, last push "
+            "{}\n".format(owner, repo, str(repository["archived"]).lower(),
+                          repository["pushed_at"]))
 
     prs = []
     pr_events = {}
@@ -11252,6 +11300,10 @@ def acquire(args, env):
         bundle["pr_activity"] = pr_activity
     if linked_items is not None:
         bundle["linked_items"] = linked_items
+    # Only when the PR listing was refused (repository_without_pulls): a
+    # repository whose PRs read carries no `repository` fact.
+    if repository is not None:
+        bundle["repository"] = repository
     # always when collected, empty or not: a later window that collected
     # nothing must clear an earlier window's standing list in a merged view
     if module_ownership is not None:
