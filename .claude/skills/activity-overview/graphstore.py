@@ -1167,11 +1167,13 @@ def get_clone_info(conn, project, repo, frm, to):
 # maintainer_org / community / unknown label with the deciding signal:
 # gather collect_affiliations), and `pr_activity` (each window PR's check
 # results, review-thread resolved flags and lifecycle events: gather
-# collect_pr_activity).
+# collect_pr_activity), and `repository` (pull requests turned off, archived,
+# last push, as read when GitHub refused the PR listing: gather
+# repository_without_pulls; only such a window has it).
 WINDOW_FACT_KEYS = ("workflow_stats", "code_graph", "code_owners",
                     "label_taxonomy", "newcomers", "module_notes",
                     "pr_history", "affiliations", "pr_activity",
-                    "module_ownership", "linked_items")
+                    "module_ownership", "linked_items", "repository")
 
 
 def _window_facts_key(project, repo, frm, to):

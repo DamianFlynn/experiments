@@ -1921,9 +1921,33 @@ def section_ownership(view, multi=False):
     return out
 
 
+def repository_without_pulls(view):
+    """The view's `repository` fact as a numbers row, or None: present only
+    when gather found pull requests turned off for the repository (GitHub
+    answered 404 on its PR listing and `has_pull_requests` false)."""
+    rp = view.get("repository")
+    if not isinstance(rp, dict) or rp.get("pull_requests_enabled") is not False:
+        return None
+    return {"repo": _slug(view), "pull_requests_enabled": False,
+            "issues_enabled": rp.get("issues_enabled"),
+            "archived": rp.get("archived"), "pushed_at": rp.get("pushed_at"),
+            "created_at": rp.get("created_at"),
+            "pull_requests_disabled_since": rp.get("pull_requests_disabled_since"),
+            "read_at": rp.get("read_at")}
+
+
 def _coverage(view):
     notes = []
     m = view.get("meta") or {}
+    rp = repository_without_pulls(view)
+    if rp:
+        notes.append(
+            "pull requests are turned off for {} (GitHub has_pull_requests false when "
+            "read on {}; when they were turned off is not known; archived: {}; last "
+            "push {}): it takes no pull requests, so its work is counted from commits, "
+            "releases and tags only".format(
+                rp["repo"], (rp.get("read_at") or "")[:10] or "an unknown day",
+                "yes" if rp.get("archived") else "no", rp.get("pushed_at") or "unknown"))
     if m.get("state_as_of"):
         notes.append("records are as last gathered on {} (meta.state_as_of)"
                      .format(m["state_as_of"]))
@@ -2121,10 +2145,19 @@ def section_numbers(views, multi=False):
         f["stories_selected"] = len(st.get("selected") or [])
         f["trains_in_flight"] = sum(1 for t in v.get("trains") or []
                                     if t.get("outcome") == "in_flight")
+        rp = repository_without_pulls(v)
+        if rp:
+            f["pull_requests_enabled"] = False
         per.append({"repo": _slug(v), "facts": {k: x for k, x in f.items() if x is not None},
                     "coverage": _coverage(v)})
+    # Members that take no pull requests (the per-window fact `repository`):
+    # the record states it in By the numbers. Absent when every member's PRs read.
+    without = [r for r in (repository_without_pulls(v) for v in views) if r]
     if len(per) == 1:
-        return {"facts": per[0]["facts"], "coverage": per[0]["coverage"], "omit": None}
+        out = {"facts": per[0]["facts"], "coverage": per[0]["coverage"], "omit": None}
+        if without:
+            out["repositories_without_pull_requests"] = without
+        return out
     total = {}
     additive = ("merged_prs", "classified_prs", "plumbing_prs", "product_prs",
                 "modules_touched", "modules_reader_facing", "modules_new",
@@ -2143,10 +2176,13 @@ def section_numbers(views, multi=False):
     if total.get("classified_prs"):
         total["plumbing_share_pct"] = round(100.0 * total.get("plumbing_prs", 0)
                                             / total["classified_prs"])
-    return {"facts": total, "by_repo": per,
-            "coverage": sorted({c for p in per for c in p["coverage"]}),
-            "note": "people counts are per repository (a person can work in several)",
-            "omit": None}
+    out = {"facts": total, "by_repo": per,
+           "coverage": sorted({c for p in per for c in p["coverage"]}),
+           "note": "people counts are per repository (a person can work in several)",
+           "omit": None}
+    if without:
+        out["repositories_without_pull_requests"] = without
+    return out
 
 
 def _qualified(repo, name, multi):

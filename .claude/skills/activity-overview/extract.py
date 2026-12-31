@@ -131,7 +131,7 @@ _RAW_KEYS = ("meta", "prs", "issues", "commits", "code_events", "symbol_events",
              "milestones", "releases", "workflow_stats", "code_graph",
              "code_owners", "label_taxonomy", "newcomers", "module_notes",
              "pr_history", "pr_activity", "module_ownership", "affiliations",
-             "linked_items", "prior_activity",
+             "linked_items", "repository", "prior_activity",
              "artifacts", "people")
 
 # Reverse of derive._SYMBOL_CHANGE_TO_EVENT: the ledger stored the MAPPED event
@@ -474,6 +474,12 @@ def extract(conn, project, repo, ts_from, ts_to, max_depth=6, warn=None,
     # number the latest window overlapping the view (`_merged_linked_items`).
     if "linked_items" in facts:
         bundle["linked_items"] = facts["linked_items"]
+    # Repository facts (per-window, written only when GitHub refused the PR
+    # listing because pull requests are turned off: gather
+    # repository_without_pulls): the latest window overlapping the view, like
+    # the structure; absent for a repository whose PRs read.
+    if "repository" in facts:
+        bundle["repository"] = facts["repository"]
     # Contributor affiliation (per-window only): the gathered window's fact
     # as stored, or each person's latest decision over the windows
     # overlapping the view (`_merged_affiliations`); absent when no gather
